@@ -19,7 +19,7 @@ BEGIN TRAN;
     WHEN NOT MATCHED THEN INSERT (destination, store, mode, changed_by) VALUES (s.destination, s.store, 'shadow', 'dry run');
 
     DELETE FROM rpt.workforce_events WHERE employee_id IN (SELECT value FROM OPENJSON(@ids));
-    EXEC @events = rpt.usp_rebuild_events @employee_ids = @ids;
+    EXEC @events = rpt.usp_rebuild_events @employee_ids = @ids, @history_days = 0;
     SET @queued = (SELECT COUNT(*) FROM [out].deliveries WHERE delivery_id > @before);
 
     INSERT INTO @summary
@@ -27,7 +27,7 @@ BEGIN TRAN;
     FROM [out].deliveries WHERE delivery_id > @before
     GROUP BY event_type, action, status;
 
-    EXEC rpt.usp_rebuild_events @employee_ids = @ids;
+    EXEC rpt.usp_rebuild_events @employee_ids = @ids, @history_days = 0;
     SET @queued_again = (SELECT COUNT(*) FROM [out].deliveries WHERE delivery_id > @before) - @queued;
 ROLLBACK;
 

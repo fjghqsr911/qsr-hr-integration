@@ -54,8 +54,19 @@
   Deliveries (after 13-delivery-tables.sql): new and meaningfully changed events are queued in out.deliveries for each
   destination that takes them, only for stores switched to shadow or live in ref.store_modes (step 5). With every store
   off, nothing is queued.
+
+  History is not queued: a NEW event that was entered in UKG more than @history_days days ago (default 60). The hub
+  keeps an employee for 24 months after the last termination (stage.usp_purge_out_of_scope removes older ones on the
+  1st of the month). When such an employee is rehired, or edited in UKG, the sync loads the whole job history and every
+  old hire, pay change and termination is built here as a new event. Queued, they would be sent in date order ahead of
+  the rehire. Measured 2026-11-30 on 301 deliveries: a real change was queued at most 33 days after it was entered,
+  history 375 days or more (5 employees in 4 weeks, 21 deliveries, all shadow). The test is on entered_utc, not the
+  effective date, so a change entered today and dated months back is queued as before. Changed and removed events are
+  not tested. A person can still queue a held event (22-queue-events.sql, the tick-box on the monitor Changes page).
+  @history_days = 0 or NULL queues every new event (14-check-deliveries.sql does that; 29-check-history-rule.sql
+  checks the rule).
 */
-CREATE OR ALTER PROCEDURE rpt.usp_rebuild_events @employee_ids nvarchar(max) = NULL
+CREATE OR ALTER PROCEDURE rpt.usp_rebuild_events @employee_ids nvarchar(max) = NULL, @history_days int = 60
 AS
 BEGIN
     SET NOCOUNT ON;
@@ -281,7 +292,7 @@ BEGIN
         from_store varchar(20), to_store varchar(20), from_job varchar(20), to_job varchar(20), termination_category varchar(20),
         old_event_type varchar(40), old_effective_date date, old_from_company varchar(10), old_to_company varchar(10),
         old_from_store varchar(20), old_to_store varchar(20), old_from_job varchar(20), old_to_job varchar(20),
-        old_termination_category varchar(20));
+        old_termination_category varchar(20), entered_utc datetime2(3));
 
     BEGIN TRAN;
     WITH scoped AS (
@@ -313,13 +324,15 @@ BEGIN
            inserted.event_type, inserted.effective_date, inserted.from_company, inserted.to_company,
            inserted.from_store, inserted.to_store, inserted.from_job, inserted.to_job, inserted.termination_category,
            deleted.event_type, deleted.effective_date, deleted.from_company, deleted.to_company,
-           deleted.from_store, deleted.to_store, deleted.from_job, deleted.to_job, deleted.termination_category
+           deleted.from_store, deleted.to_store, deleted.from_job, deleted.to_job, deleted.termination_category,
+           inserted.entered_utc
     INTO @changes;
 
     /* 5. Queue deliveries (skipped until 13-delivery-tables.sql has been run).
           For each destination that takes the event type (ref.destination_events), when its new store, its old store
           (terminations) or either store of a move is shadow or live (ref.store_modes; no row = off):
-            new event                                   -> pending
+            new event                                   -> pending, unless it was entered in UKG more than
+                                                           @history_days days ago: history, not queued (header)
             changed date / store / job / company / termination category -> pending, next version (a label alone: nothing)
             removed by UKG (a correction)               -> review (nothing is sent automatically)
           Older pending or failed versions of the same event are marked superseded. */
@@ -333,7 +346,9 @@ BEGIN
                    CASE WHEN c.action = 'DELETE' THEN c.old_from_store ELSE c.from_store END AS from_store,
                    CASE WHEN c.action = 'DELETE' THEN c.old_to_store   ELSE c.to_store   END AS to_store
             FROM @changes c
-            WHERE c.action IN ('INSERT', 'DELETE')
+            WHERE c.action = 'DELETE'
+               OR (c.action = 'INSERT' AND (ISNULL(@history_days, 0) <= 0 OR c.entered_utc IS NULL
+                                            OR c.entered_utc >= DATEADD(day, -@history_days, SYSUTCDATETIME())))
                OR (c.action = 'UPDATE' AND EXISTS (
                      SELECT c.effective_date, c.from_company, c.to_company, c.from_store, c.to_store, c.from_job, c.to_job, c.termination_category
                      EXCEPT
