@@ -218,7 +218,8 @@ BEGIN
 END
 GO
 
-/* The purge of employees out of scope also removes their leave periods (same as the original, plus one line) */
+/* The purge of employees out of scope also removes their leave periods (same as the original, plus one line),
+   and their crosswalk rows (the same line as in 32-purge-crosswalk.sql, which also clears the rows left behind) */
 CREATE OR ALTER PROCEDURE stage.usp_purge_out_of_scope @LookbackMonths int = 24
 AS
 BEGIN
@@ -235,6 +236,7 @@ BEGIN
     DELETE d FROM rpt.data_quality_issues d   JOIN #out o ON o.employee_id = d.employee_id;
     DELETE j FROM stage.job_history j         JOIN #out o ON o.employee_id = j.employee_id;
     DELETE l FROM stage.leave_periods l       JOIN #out o ON o.employee_id = l.employee_id;
+    DELETE x FROM xref.employees x            JOIN #out o ON o.employee_id = x.employee_id;
     DELETE c FROM stage.employment_current c  JOIN #out o ON o.employee_id = c.employee_id;
     DELETE b FROM stage.backfill_progress b   JOIN #out o ON o.employee_id = b.employee_id;
 

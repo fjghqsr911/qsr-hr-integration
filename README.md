@@ -124,7 +124,8 @@ alone, so leave events are built from `stage.leave_periods` (script 23), never f
    `31-mark-for-refresh.sql` forces a refresh of chosen employees. The intraday sync stores the stamp too. Decided before step 1's
    rows are written; a failed refresh keeps the old row and stamp, so the next night retries it
 4. `stage.employee_contact` fully replaced (leavers' contacts removed)
-5. 1st of the month (Toronto): `stage.usp_purge_out_of_scope`
+5. 1st of the month (Toronto): `stage.usp_purge_out_of_scope` (employment, job history, leave periods, events and crosswalk rows of
+   employees terminated longer ago than the lookback)
 6. No successful intraday sync in 24h -> logs `[hub-sync] failed: ...` (picked up by the App Insights alert)
 
 ### Contact details (sensitive tier)
@@ -237,6 +238,7 @@ Run manually in the Azure portal Query editor on `sqldb-hrint`; each is safe to 
 | `29-check-history-rule.sql` | Run after re-running the updated `11-usp-rebuild-events.sql`. Part 1, rolled back: deletes and rebuilds the events of one employee who came back with old history (`@employee_number`, default `107193`) and lists which were queued (only changes entered in the last 60 days may be). Part 2, read-only: events the rule kept out of the queue since the procedure was last changed. Changes nothing |
 | `30-ukg-changed-at.sql` | Adds `stage.employment_current.ukg_changed_at` (UKG `dateTimeChanged` of the employment record, Eastern local as given). The nightly refreshes an employee whose stamp differs from the stored one (see the nightly job, step 3). The app works with or without the column and starts using it at its next run; no grants needed (the table grants cover it). Safe to rerun |
 | `31-mark-for-refresh.sql` | Forces a full refresh of chosen employees at the next nightly: sets their stored stamp to 2000-01-01 (`@employee_numbers`, comma list, empty as written = nothing marked) and lists what it marked. Deliveries for anything new follow store mode and the 60-day history rule |
+| `32-purge-crosswalk.sql` | The monthly purge also deletes the purged employees' `xref.employees` rows (same procedure as in script 23 plus one line; script 23 carries the line too). Then clears the rows the 2026-12-01 purge left behind, only if their number equals `@expected` (37) and none has a delivery; otherwise it stops and deletes nothing. Clears the monitor's "Crosswalk IDs belong to known employees" warning |
 | `tools/loa-report-to-sql.py` | Converts the LOA History report export (.xlsx) into an `EXEC stage.usp_import_leave_periods` script holding employee numbers and dates only. `python -I loa-report-to-sql.py report.xlsx out.sql [--dry-run] [--no-rebuild]` |
 
 Leave rollout, in one sitting away from :05 past 10/14/18/22 UTC: run 23, then the updated 11, then a dry-run of the
