@@ -18,6 +18,16 @@ const CAPTURE_PROFILE = (emp: string, contacts: string) =>
 export class SqlHubStore implements HubStore {
   constructor(private pool: sql.ConnectionPool) {}
 
+  /** Has 30-ukg-changed-at.sql run (stage.employment_current.ukg_changed_at exists)? Until it has, the column is left
+   *  out of every statement, so the app runs the same with or without it. Only a yes is remembered. */
+  private changedAtColumn = false;
+  private async hasChangedAt(): Promise<boolean> {
+    if (this.changedAtColumn) return true;
+    const r = await this.pool.request().query(`SELECT COL_LENGTH('stage.employment_current', 'ukg_changed_at') AS n`);
+    const n = r.recordset[0]?.n;
+    return (this.changedAtColumn = n !== null && n !== undefined);
+  }
+
   async lastSyncedUntil(): Promise<Date | null> {
     const r = await this.pool.request().query(`
       SELECT COALESCE(
@@ -66,6 +76,7 @@ export class SqlHubStore implements HubStore {
   }
 
   async replaceEmployees(ids: string[], employment: EmploymentRow[], jobHistory: JobHistoryRow[]): Promise<void> {
+    const ca = await this.hasChangedAt();
     const tx = new sql.Transaction(this.pool);
     await tx.begin();
     try {
@@ -80,16 +91,16 @@ export class SqlHubStore implements HubStore {
           INSERT INTO stage.employment_current
             (employee_id, company_id, employee_number, is_home_company, employee_status, status_start_date, original_hire_date,
              last_hire_date, termination_date, date_last_worked, termination_category, org_level1, org_level2, job_code,
-             full_or_part_time, date_in_job, first_name, preferred_name, last_name)
+             full_or_part_time, date_in_job, first_name, preferred_name, last_name${ca ? ", ukg_changed_at" : ""})
           SELECT employee_id, company_id, employee_number, is_home_company, employee_status, status_start_date, original_hire_date,
                  last_hire_date, termination_date, date_last_worked, termination_category, org_level1, org_level2, job_code,
-                 full_or_part_time, date_in_job, first_name, preferred_name, last_name
+                 full_or_part_time, date_in_job, first_name, preferred_name, last_name${ca ? ", ukg_changed_at" : ""}
           FROM OPENJSON(@emp) WITH (
             employee_id varchar(20), company_id varchar(10), employee_number varchar(20), is_home_company bit,
             employee_status char(1), status_start_date date, original_hire_date date, last_hire_date date,
             termination_date date, date_last_worked date, termination_category varchar(20), org_level1 varchar(20),
             org_level2 varchar(20), job_code varchar(20), full_or_part_time char(1), date_in_job date,
-            first_name nvarchar(100), preferred_name nvarchar(100), last_name nvarchar(100));
+            first_name nvarchar(100), preferred_name nvarchar(100), last_name nvarchar(100)${ca ? ", ukg_changed_at datetime2(0)" : ""});
 
           DELETE FROM stage.job_history WHERE employee_id IN (SELECT value FROM OPENJSON(@ids));
           INSERT INTO stage.job_history
@@ -194,6 +205,7 @@ export class SqlHubStore implements HubStore {
   }
 
   async upsertEmployment(rows: EmploymentRow[]): Promise<void> {
+    const ca = await this.hasChangedAt();
     await this.pool.request().input("r", sql.NVarChar(sql.MAX), JSON.stringify(rows)).query(`
       ${CAPTURE_STATUS("@r")}
       ${CAPTURE_PROFILE("@r", "NULL")}
@@ -203,28 +215,30 @@ export class SqlHubStore implements HubStore {
             employee_status char(1), status_start_date date, original_hire_date date, last_hire_date date,
             termination_date date, date_last_worked date, termination_category varchar(20), org_level1 varchar(20),
             org_level2 varchar(20), job_code varchar(20), full_or_part_time char(1), date_in_job date,
-            first_name nvarchar(100), preferred_name nvarchar(100), last_name nvarchar(100))) AS s
+            first_name nvarchar(100), preferred_name nvarchar(100), last_name nvarchar(100)${ca ? ", ukg_changed_at datetime2(0)" : ""})) AS s
         ON t.employee_id = s.employee_id AND t.company_id = s.company_id
       WHEN MATCHED THEN UPDATE SET
         employee_number = s.employee_number, is_home_company = s.is_home_company, employee_status = s.employee_status,
         status_start_date = s.status_start_date, original_hire_date = s.original_hire_date, last_hire_date = s.last_hire_date,
         termination_date = s.termination_date, date_last_worked = s.date_last_worked, termination_category = s.termination_category,
         org_level1 = s.org_level1, org_level2 = s.org_level2, job_code = s.job_code, full_or_part_time = s.full_or_part_time,
-        date_in_job = s.date_in_job,
+        date_in_job = s.date_in_job,${ca ? " ukg_changed_at = COALESCE(s.ukg_changed_at, t.ukg_changed_at)," : ""}
         first_name = COALESCE(s.first_name, t.first_name), preferred_name = COALESCE(s.preferred_name, t.preferred_name),
         last_name = COALESCE(s.last_name, t.last_name), updated_utc = SYSUTCDATETIME()
       WHEN NOT MATCHED THEN INSERT
         (employee_id, company_id, employee_number, is_home_company, employee_status, status_start_date, original_hire_date,
          last_hire_date, termination_date, date_last_worked, termination_category, org_level1, org_level2, job_code,
-         full_or_part_time, date_in_job, first_name, preferred_name, last_name)
+         full_or_part_time, date_in_job, first_name, preferred_name, last_name${ca ? ", ukg_changed_at" : ""})
         VALUES (s.employee_id, s.company_id, s.employee_number, s.is_home_company, s.employee_status, s.status_start_date,
          s.original_hire_date, s.last_hire_date, s.termination_date, s.date_last_worked, s.termination_category, s.org_level1,
-         s.org_level2, s.job_code, s.full_or_part_time, s.date_in_job, s.first_name, s.preferred_name, s.last_name);`);
+         s.org_level2, s.job_code, s.full_or_part_time, s.date_in_job, s.first_name, s.preferred_name, s.last_name${ca ? ", s.ukg_changed_at" : ""});`);
   }
 
   async currentEmployment(): Promise<SnapshotRow[]> {
+    const ca = await this.hasChangedAt();
     const r = await this.pool.request().query(`
       SELECT employee_id, company_id, employee_status, org_level1, org_level2, job_code, full_or_part_time
+             ${ca ? ", CONVERT(varchar(19), ukg_changed_at, 126) AS ukg_changed_at" : ""}
       FROM stage.employment_current`);
     return r.recordset;
   }

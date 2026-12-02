@@ -116,8 +116,13 @@ alone, so leave events are built from `stage.leave_periods` (script 23), never f
 1. Employment details for status A and L -> today's `stage.employment_snapshot` (Toronto date) + refresh current rows (with names)
 2. Person details -> names + contact details + birth month/day (year discarded immediately) for active / on-leave staff only (everything else discarded)
 3. Full refresh (employment + job history + events) for employees active in the DB but no longer A/L in UKG (missed terminations),
-   A/L employees never seen, and employees whose status, district, store, job or FT/PT differs from the DB (changes the intraday
-   sync missed). Decided before step 1's rows are written; a failed refresh keeps the old row, so the next night retries it
+   A/L employees never seen, employees whose status, district, store, job or FT/PT differs from the DB (changes the intraday
+   sync missed), and employees whose UKG `dateTimeChanged` differs from the stamp stored in `stage.employment_current.ukg_changed_at`
+   (script 30). The last rule catches changes UKG's `employee-changes` feed never lists, mostly pay changes with nothing else
+   changed: measured 2026-12-02, 15 such changes entered in November were in UKG and not in the hub, and for those the stamp
+   equals the job-history row's created time to within 2 seconds. A stored stamp of NULL means not seen yet (stored, no refresh);
+   `31-mark-for-refresh.sql` forces a refresh of chosen employees. The intraday sync stores the stamp too. Decided before step 1's
+   rows are written; a failed refresh keeps the old row and stamp, so the next night retries it
 4. `stage.employee_contact` fully replaced (leavers' contacts removed)
 5. 1st of the month (Toronto): `stage.usp_purge_out_of_scope`
 6. No successful intraday sync in 24h -> logs `[hub-sync] failed: ...` (picked up by the App Insights alert)
@@ -230,6 +235,8 @@ Run manually in the Azure portal Query editor on `sqldb-hrint`; each is safe to 
 | `28-entered-time-utc.sql` | Run after re-running the updated `11-usp-rebuild-events.sql`. UKG gives `dateTimeCreated` in Eastern local time with no zone; the procedure now converts it to UTC for `entered_utc`, and this script corrects the events built before (recomputed from `stage.job_history`, so a second run changes nothing). Queues no deliveries |
 | `27-profile-changes.sql` | Name and email changes of existing employees: `stage.profile_changes` (dates only), `stage.usp_capture_profile` (called by the syncs before employment and contacts are overwritten), the two event types `Name change` and `Email change` for both destinations as action `update`, grants. Run it, then rerun the updated `11-usp-rebuild-events.sql` (step 3c builds the events). Until then the syncs skip the capture |
 | `29-check-history-rule.sql` | Run after re-running the updated `11-usp-rebuild-events.sql`. Part 1, rolled back: deletes and rebuilds the events of one employee who came back with old history (`@employee_number`, default `107193`) and lists which were queued (only changes entered in the last 60 days may be). Part 2, read-only: events the rule kept out of the queue since the procedure was last changed. Changes nothing |
+| `30-ukg-changed-at.sql` | Adds `stage.employment_current.ukg_changed_at` (UKG `dateTimeChanged` of the employment record, Eastern local as given). The nightly refreshes an employee whose stamp differs from the stored one (see the nightly job, step 3). The app works with or without the column and starts using it at its next run; no grants needed (the table grants cover it). Safe to rerun |
+| `31-mark-for-refresh.sql` | Forces a full refresh of chosen employees at the next nightly: sets their stored stamp to 2000-01-01 (`@employee_numbers`, comma list, empty as written = nothing marked) and lists what it marked. Deliveries for anything new follow store mode and the 60-day history rule |
 | `tools/loa-report-to-sql.py` | Converts the LOA History report export (.xlsx) into an `EXEC stage.usp_import_leave_periods` script holding employee numbers and dates only. `python -I loa-report-to-sql.py report.xlsx out.sql [--dry-run] [--no-rebuild]` |
 
 Leave rollout, in one sitting away from :05 past 10/14/18/22 UTC: run 23, then the updated 11, then a dry-run of the

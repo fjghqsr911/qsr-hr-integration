@@ -173,11 +173,37 @@ module.exports = async () => {
     eq(before(p.calls[0].text, "contacts"), ["NULL", "@c"]);
     p = fakePool(); s = new SqlHubStore(p);
     await s.upsertEmployment([{ employee_id: "E1", company_id: "SWN6T" }]);
-    eq(before(p.calls[0].text, "employment"), ["@r", "NULL"]);
+    eq(before(p.calls.at(-1).text, "employment"), ["@r", "NULL"]);   // calls[0] is the column check
     p = fakePool(() => ({ recordset: [{ employee_id: "E1" }, { employee_id: "E7" }], recordsets: [[]] })); s = new SqlHubStore(p);
     eq(await s.profileChangeIds(), ["E1", "E7"]);
     assert(/IF OBJECT_ID\('stage\.profile_changes', 'U'\) IS NOT NULL/.test(p.calls[0].text) && /built_utc IS NULL/.test(p.calls[0].text), "guarded read of unbuilt changes");
     eq(await new SqlHubStore(fakePool(() => ({}))).profileChangeIds(), [], "script 27 not run yet: nothing pending");
+  });
+  await test("store: the UKG stamp (ukg_changed_at) is written and read only once script 30 has run; a yes is remembered", async () => {
+    const isCheck = (c) => /COL_LENGTH\('stage\.employment_current', 'ukg_changed_at'\)/.test(c.text);
+    const mssql = require("mssql"); const saved = { T: mssql.Transaction, R: mssql.Request };
+    const run = async (p) => {
+      const s = new SqlHubStore(p);
+      mssql.Transaction = class { constructor() {} async begin() {} async commit() {} async rollback() {} };
+      mssql.Request = class { constructor() { return p.request(); } };
+      try { await s.replaceEmployees(["E1"], [{ employee_id: "E1", company_id: "SWN6T", ukg_changed_at: "2026-10-19T11:51:43" }], []); }
+      finally { mssql.Transaction = saved.T; mssql.Request = saved.R; }
+      await s.upsertEmployment([{ employee_id: "E1", company_id: "SWN6T", ukg_changed_at: "2026-10-19T11:51:43" }]);
+      await s.currentEmployment();
+      const find = (re) => p.calls.find(c => re.test(c.text)).text;
+      return { replace: find(/DELETE FROM stage\.employment_current/), upsert: find(/MERGE stage\.employment_current/),
+               read: find(/SELECT employee_id, company_id, employee_status, org_level1/), checks: p.calls.filter(isCheck).length };
+    };
+    const without = await run(fakePool());                                    // column missing: the check answers nothing
+    assert(![without.replace, without.upsert, without.read].some(q => /ukg_changed_at/.test(q)), "no column -> never named");
+    eq(without.checks, 3, "asked again each time while the column is missing");
+    const w = await run(fakePool((text) => /COL_LENGTH/.test(text) ? { recordset: [{ n: 7 }] } : { recordset: [], recordsets: [[]] }));
+    assert(/last_name, ukg_changed_at\)\s+SELECT/.test(w.replace) && /last_name, ukg_changed_at\s+FROM OPENJSON\(@emp\)/.test(w.replace) &&
+           /last_name nvarchar\(100\), ukg_changed_at datetime2\(0\)\);/.test(w.replace), "replace inserts the stamp from the JSON");
+    assert(/ukg_changed_at datetime2\(0\)\)\) AS s/.test(w.upsert) && /ukg_changed_at = COALESCE\(s\.ukg_changed_at, t\.ukg_changed_at\),/.test(w.upsert) &&
+           /last_name, ukg_changed_at\)\s+VALUES/.test(w.upsert) && /s\.last_name, s\.ukg_changed_at\);/.test(w.upsert), "merge reads, updates (keeping a stored stamp when UKG gives none) and inserts it");
+    assert(/CONVERT\(varchar\(19\), ukg_changed_at, 126\) AS ukg_changed_at/.test(w.read), "read back to the second, as text");
+    eq(w.checks, 1, "a yes is remembered for the life of the store");
   });
   await test("replaceAllContacts: INSERT + OPENJSON include birth_month / birth_day (tinyint)", async () => {
     const mssql = require("mssql"); const saved = { T: mssql.Transaction, R: mssql.Request };

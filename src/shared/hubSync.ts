@@ -24,6 +24,8 @@ export interface EmploymentRow {
   termination_category: string | null; org_level1: string | null; org_level2: string | null; job_code: string | null;
   full_or_part_time: string | null; date_in_job: string | null;
   first_name: string | null; preferred_name: string | null; last_name: string | null;
+  /** UKG dateTimeChanged of this employment record (Eastern local time, exactly as given). See touchedEmployees. */
+  ukg_changed_at: string | null;
 }
 
 export interface JobHistoryRow {
@@ -43,6 +45,8 @@ export interface Names { first: string | null; preferred: string | null; last: s
 export interface SnapshotRow {
   employee_id: string; company_id: string; employee_status: string;
   org_level1: string | null; org_level2: string | null; job_code: string | null; full_or_part_time: string | null;
+  /** Stored UKG stamp ("yyyy-mm-ddThh:mm:ss"); null or missing = not seen yet. Not part of the daily snapshot. */
+  ukg_changed_at?: string | null;
 }
 
 export interface HubStore {
@@ -103,6 +107,8 @@ const toBool = (v: any): boolean | null => (v === null || v === undefined || v =
 export const toDateOnly = (v: any): string | null => { const s = nz(v); return s && /^\d{4}-\d{2}-\d{2}/.test(s) ? s.slice(0, 10) : null; };
 /** -> "2026-04-20T13:05:00" (no timezone; stored as UTC/as-given) */
 export const toDateTime = (v: any): string | null => { const s = nz(v); return s && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(s) ? s.slice(0, 19) : (toDateOnly(s) ? `${toDateOnly(s)}T00:00:00` : null); };
+/** UKG change stamp -> "yyyy-mm-ddThh:mm:ss" (always with seconds, so it equals what the database gives back) */
+export const toStamp = (v: any): string | null => { const s = toDateTime(v); return s && s.length === 16 ? `${s}:00` : s; };
 const iso = (d: Date) => d.toISOString().replace(/\.\d{3}Z$/, "Z");
 
 export function termCategory(code: string | null, termType: string | null, map: Map<string, TermCode>): string {
@@ -132,6 +138,7 @@ export function mapEmployment(r: any, names: { first: string | null; preferred: 
     termination_category: status === "T" ? termCategory(nz(r.terminationReasonCode), nz(r.termType), map) : null,
     org_level1: nz(r.orgLevel1Code), org_level2: nz(r.orgLevel2Code), job_code: nz(r.primaryJobCode) ?? nz(r.jobCode),
     full_or_part_time: nz(r.fullTimeOrPartTimeCode), date_in_job: toDateOnly(r.dateInJob),
+    ukg_changed_at: toStamp(r.dateTimeChanged),
     first_name: names?.first ?? null, preferred_name: names?.preferred ?? null, last_name: names?.last ?? null
   };
 }
@@ -207,6 +214,22 @@ export function changedEmployees(ukg: EmploymentRow[], db: SnapshotRow[]): strin
   const out = new Set<string>();
   for (const r of ukg) if (known.has(r.employee_id) && stored.get(key(r)) !== sig(r)) out.add(r.employee_id);
   for (const r of db) if ((r.employee_status === "A" || r.employee_status === "L") && ukgIds.has(r.employee_id) && !inUkg.has(key(r))) out.add(r.employee_id);
+  return [...out];
+}
+
+/** Employees the database knows who have a company record whose UKG "last changed" stamp (dateTimeChanged) differs
+ *  from the stored one. This catches changes the employee-changes feed leaves out: mostly pay changes with nothing
+ *  else changed, which changedEmployees cannot see (measured 2026-12-02: the stamp equals the created time of the
+ *  job-history row to within 2 seconds, and about 20 records change per day). A stored stamp of null is "not seen
+ *  yet": the write that follows stores it and nothing is refreshed, so the first night after the column is added
+ *  refreshes nobody. 31-mark-for-refresh.sql stores 2000-01-01 to force a refresh. */
+export function touchedEmployees(ukg: EmploymentRow[], db: SnapshotRow[]): string[] {
+  const stored = new Map(db.map(r => [`${r.employee_id}|${r.company_id}`, r.ukg_changed_at ?? null]));
+  const out = new Set<string>();
+  for (const r of ukg) {
+    const was = stored.get(`${r.employee_id}|${r.company_id}`);
+    if (was && r.ukg_changed_at && was !== r.ukg_changed_at) out.add(r.employee_id);
+  }
   return [...out];
 }
 
@@ -322,7 +345,7 @@ export async function runIntradaySync(store: HubStore, ukg: UkgSource, opts: Syn
 export interface NightlyResult {
   status: "succeeded" | "partial" | "failed" | "skipped";
   snapshotDate?: string; activeOrLeave?: number; snapshotRows?: number;
-  newEmployees?: number; noLongerActive?: number; employeesChanged?: number; employeesFailed?: number;
+  newEmployees?: number; noLongerActive?: number; employeesChanged?: number; employeesTouched?: number; employeesFailed?: number;
   contactsStored?: number; purged?: number | null; hoursSinceIntradaySuccess?: number | null;
   staleAlert?: boolean; ukgCalls?: number; message?: string;
 }
@@ -334,8 +357,10 @@ export interface NightlyResult {
       Everything else is discarded.
    3. Compared with the database before anything is overwritten: employees active in the database but no longer A/L in
       UKG (missed terminations), A/L employees the database has never seen, and employees whose status, district, store,
-      job or FT/PT differs (changes the intraday sync missed) -> full refresh (employment + job history + events) for
-      just those. Everyone else's current rows (with names) are refreshed from step 1.
+      job or FT/PT differs (changes the intraday sync missed), and employees whose UKG "last changed" stamp differs
+      from the stored one (changes the feed never listed, mostly pay-only: touchedEmployees) -> full refresh
+      (employment + job history + events) for just those. Everyone else's current rows (with names and the stamp)
+      are refreshed from step 1.
    4. Contacts: full replace (active / on-leave only), so leavers' contact details are removed.
    5. 1st of the month (Toronto): purge employees terminated more than the lookback ago.
    6. Stale check: no successful intraday sync in 24 hours -> alert.
@@ -397,8 +422,10 @@ export async function runNightly(store: HubStore, ukg: UkgSource,
     const noLongerActive = [...dbActive].filter(id => !activeIds.has(id));
     const unseen = [...activeIds].filter(id => !known.has(id));
     const changed = changedEmployees(employment, db);
-    const refreshIds = [...new Set([...noLongerActive, ...unseen, ...changed])];
-    if (refreshIds.length) log(`refreshing ${refreshIds.length}: ${noLongerActive.length} no longer active, ${unseen.length} new, ${changed.length} changed`);
+    const changedSet = new Set(changed);
+    const touched = touchedEmployees(employment, db).filter(id => !changedSet.has(id));    // UKG stamp moved, nothing else differs
+    const refreshIds = [...new Set([...noLongerActive, ...unseen, ...changed, ...touched])];
+    if (refreshIds.length) log(`refreshing ${refreshIds.length}: ${noLongerActive.length} no longer active, ${unseen.length} new, ${changed.length} changed, ${touched.length} changed in UKG since the last read`);
 
     // refresh current rows (with names) for everyone else. Employees being refreshed get theirs from the full refresh;
     // if that fails, their old row stays, so the next night finds the difference again and retries.
@@ -441,7 +468,8 @@ export async function runNightly(store: HubStore, ukg: UkgSource,
       failed ? `${failed} employee refresh(es) failed` : (staleAlert ? "Stale intraday sync" : undefined));
     return {
       status, snapshotDate, activeOrLeave: activeIds.size, snapshotRows: snap.length, newEmployees: unseen.length,
-      noLongerActive: noLongerActive.length, employeesChanged: changed.length, employeesFailed: failed, contactsStored: contacts.length, purged,
+      noLongerActive: noLongerActive.length, employeesChanged: changed.length, employeesTouched: touched.length, employeesFailed: failed,
+      contactsStored: contacts.length, purged,
       hoursSinceIntradaySuccess: hours === null ? null : Math.round(hours * 10) / 10, staleAlert, ukgCalls: calls
     };
   } catch (e: any) {
