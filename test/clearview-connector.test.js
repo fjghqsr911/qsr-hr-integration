@@ -7,7 +7,7 @@ const SIN = "123456789";
 
 module.exports = async () => {
   const { ClearviewClient, ClearviewError, safeMessage, _resetFirstCallLog } = require(path.join(DIST, "shared", "clearview", "client.js"));
-  const { ClearviewConnector, ClearviewApiReads, classify, currentRate, currentPay, normalizePayType, sameName } = require(path.join(DIST, "shared", "clearview", "connector.js"));
+  const { ClearviewConnector, ClearviewApiReads, classify, currentRate, currentPay, normalizePayType, sameName, patchVariants } = require(path.join(DIST, "shared", "clearview", "connector.js"));
   const { codeKey } = require(path.join(DIST, "shared", "delivery.js"));
   const { discover, tdlDigits, hubDigits } = require(path.join(DIST, "shared", "clearview", "discover.js"));
   const { DeliveryError } = require(path.join(DIST, "shared", "delivery.js"));
@@ -184,38 +184,44 @@ module.exports = async () => {
     eq(err.kind, "abort");
   });
 
-  await test("connector: store transfer - GET assignments, POST new, end the open previous one (PUT), PATCH reporting store; existing assignment -> no POST; PATCH 400 -> warning only", async () => {
+  await test("connector: store transfer - GET assignments, POST new, end the open previous one (PUT), then read the reporting store (never patched); existing assignment -> no POST; old reporting store -> warning only", async () => {
     const payload = { assignment: { storeId: 2283, startDate: "2026-11-03", nameOnRegister: "Ann Example" }, endPrevious: { fromStore: "T02462", storeId: 18, storeNumber: 2462, assignmentId: "$lookup:previousAssignmentId", endDate: "2026-11-02" }, reportingStoreId: 2283 };
     const open = [{ assignmentId: 901, storeId: 18, storeNumber: 2462, startDate: "2025-01-01", endDate: null, employeeNameOnRegister: "Ann" },
                   { assignmentId: 905, storeId: 99, storeNumber: 9999, startDate: "2025-06-01", endDate: null, employeeNameOnRegister: "Ann" },        // shared staff: unrelated open assignment stays
                   { assignmentId: 880, storeId: 18, storeNumber: 2462, startDate: "2024-01-01", endDate: "2024-12-31" }];                           // already ended
     let f = fakeFetch({ "GET /api/v2/employeeStoreAssignment/55501": [200, open], "POST /api/v2/employeeStoreAssignment/55501": [200, { assignmentId: 902 }],
-                        "PUT /api/v2/employeeStoreAssignment/55501/assignment/901": [200, {}], "PATCH /api/v2/employee/55501": [200, {}] });
+                        "PUT /api/v2/employeeStoreAssignment/55501/assignment/901": [200, {}], "GET /api/v2/employee/55501": [200, { standardInformation: { employeeId: 55501, reportingStoreId: 2283 } }] });
     let r = await connector(f).execute(planOf("store", payload), ctxFor({ delivery: { ...ctxFor().delivery, action: "store" } }));
-    eq(seq(f), ["GET /employeeStoreAssignment/55501", "POST /employeeStoreAssignment/55501", "PUT /employeeStoreAssignment/55501/assignment/901", "PATCH /employee/55501"], "only the from_store assignment is ended");
+    eq(seq(f), ["GET /employeeStoreAssignment/55501", "POST /employeeStoreAssignment/55501", "PUT /employeeStoreAssignment/55501/assignment/901", "GET /employee/55501"], "only the from_store assignment is ended");
+    assert(!f.calls.some(c => c.method === "PATCH"), "the reporting store is never patched: Clearview has no call for it");
     eq(f.calls[0].query.includeInactiveStoreAssignment, "false");
     eq(f.calls[1].body, payload.assignment);
     eq(f.calls[2].body, { storeId: 18, startDate: "2025-01-01", endDate: "2026-11-02", nameOnRegister: "Ann", idOnRegister: null });
-    eq(f.calls[3].body, [{ op: "replace", path: "reportingStoreId", value: 2283 }]);
     eq(r, { responseRef: "assignment:902", warning: undefined, xref: undefined });
     const logs = [];
     f = fakeFetch({ "GET /api/v2/employeeStoreAssignment/55501": [200, [...open, { assignmentId: 950, storeId: 2283, startDate: "2026-11-03", endDate: null }]],
-                    "PUT /api/v2/employeeStoreAssignment/55501/assignment/901": [200, {}], "PATCH /api/v2/employee/55501": [400, { message: "reportingStoreId is read only" }] });
+                    "PUT /api/v2/employeeStoreAssignment/55501/assignment/901": [200, {}], "GET /api/v2/employee/55501": [200, { standardInformation: { employeeId: 55501, reportingStoreId: 18 } }] });
     const c = connector(f, m => logs.push(m));
     r = await c.execute(planOf("store", payload), ctxFor());
-    eq(seq(f), ["GET /employeeStoreAssignment/55501", "PUT /employeeStoreAssignment/55501/assignment/901", "PATCH /employee/55501"]);
+    eq(seq(f), ["GET /employeeStoreAssignment/55501", "PUT /employeeStoreAssignment/55501/assignment/901", "GET /employee/55501"]);
     eq(r.responseRef, "assignment:950");
-    eq(r.warning, "store assignment already present; reporting store not changed: Clearview 400 on PATCH /employee/55501: reportingStoreId is read only");
-    await c.execute(planOf("store", payload), ctxFor());
-    eq(logs.length, 1, "the PATCH rejection is logged once per run");
+    eq(r.warning, "store assignment already present; reporting store not changed (Clearview store id 18, should be 2283): the API cannot change it, change it in Clearview");
+    eq(logs.length, 0, "nothing logged: the note is on the delivery");
+    // the look itself fails: still sent, with a note; a 403 on it aborts like any other call
+    f = fakeFetch({ "GET /api/v2/employeeStoreAssignment/55501": [200, open], "POST /api/v2/employeeStoreAssignment/55501": [200, { assignmentId: 1 }], "PUT /api/v2/employeeStoreAssignment/55501/assignment/901": [200, {}], "GET /api/v2/employee/55501": [500, "oops"] });
+    r = await connector(f).execute(planOf("store", payload), ctxFor());
+    eq(r.warning, "reporting store not checked: change it in Clearview if it is still the previous store");
+    f = fakeFetch({ "GET /api/v2/employeeStoreAssignment/55501": [200, open], "POST /api/v2/employeeStoreAssignment/55501": [200, { assignmentId: 1 }], "PUT /api/v2/employeeStoreAssignment/55501/assignment/901": [200, {}], "GET /api/v2/employee/55501": [403, "Forbidden"] });
+    let denied = null; try { await connector(f).execute(planOf("store", payload), ctxFor()); } catch (e) { denied = e; }
+    eq(denied.kind, "abort");
     // previous store matched by storeNumber alone, by neither (warning, nothing ended), or not mapped at all (warning)
-    f = fakeFetch({ "GET /api/v2/employeeStoreAssignment/55501": [200, open], "POST /api/v2/employeeStoreAssignment/55501": [200, { assignmentId: 1 }], "PUT /api/v2/employeeStoreAssignment/55501/assignment/901": [200, {}], "PATCH /api/v2/employee/55501": [200, {}] });
+    f = fakeFetch({ "GET /api/v2/employeeStoreAssignment/55501": [200, open], "POST /api/v2/employeeStoreAssignment/55501": [200, { assignmentId: 1 }], "PUT /api/v2/employeeStoreAssignment/55501/assignment/901": [200, {}], "GET /api/v2/employee/55501": [200, { standardInformation: { employeeId: 55501, reportingStoreId: 2283 } }] });
     await connector(f).execute(planOf("store", { ...payload, endPrevious: { ...payload.endPrevious, storeId: null } }), ctxFor());
     eq(seq(f)[2], "PUT /employeeStoreAssignment/55501/assignment/901");
-    f = fakeFetch({ "GET /api/v2/employeeStoreAssignment/55501": [200, open], "POST /api/v2/employeeStoreAssignment/55501": [200, { assignmentId: 1 }], "PATCH /api/v2/employee/55501": [200, {}] });
+    f = fakeFetch({ "GET /api/v2/employeeStoreAssignment/55501": [200, open], "POST /api/v2/employeeStoreAssignment/55501": [200, { assignmentId: 1 }], "GET /api/v2/employee/55501": [200, { standardInformation: { employeeId: 55501, reportingStoreId: 2283 } }] });
     r = await connector(f).execute(planOf("store", { ...payload, endPrevious: { ...payload.endPrevious, fromStore: "T00037", storeId: 5, storeNumber: 37 } }), ctxFor());
-    eq(seq(f), ["GET /employeeStoreAssignment/55501", "POST /employeeStoreAssignment/55501", "PATCH /employee/55501"]); eq(r.warning, "no open assignment for previous store T00037; nothing ended");
-    f = fakeFetch({ "GET /api/v2/employeeStoreAssignment/55501": [200, open], "POST /api/v2/employeeStoreAssignment/55501": [200, { assignmentId: 1 }], "PATCH /api/v2/employee/55501": [200, {}] });
+    eq(seq(f), ["GET /employeeStoreAssignment/55501", "POST /employeeStoreAssignment/55501", "GET /employee/55501"]); eq(r.warning, "no open assignment for previous store T00037; nothing ended");
+    f = fakeFetch({ "GET /api/v2/employeeStoreAssignment/55501": [200, open], "POST /api/v2/employeeStoreAssignment/55501": [200, { assignmentId: 1 }], "GET /api/v2/employee/55501": [200, { standardInformation: { employeeId: 55501, reportingStoreId: 2283 } }] });
     r = await connector(f).execute(planOf("store", { ...payload, endPrevious: { ...payload.endPrevious, fromStore: "T99999", storeId: null, storeNumber: null } }), ctxFor());
     eq(seq(f).length, 3); eq(r.warning, "previous store T99999 is not mapped; no assignment ended");
     const temp = { ...payload, endPrevious: null, reportingStoreId: null };
@@ -306,6 +312,26 @@ module.exports = async () => {
     const f = fakeFetch({ "PATCH /api/v2/employee/55501": [200, {}] });
     const body = [{ op: "replace", path: "empCatCode", value: "FullTime" }];
     eq(await connector(f).execute(planOf("update", body), ctxFor()), { responseRef: "employee:55501", xref: undefined }); eq(f.calls[0].body, body);
+    eq(f.calls.length, 1, "the documented name accepted: one call");
+    // Clearview refuses the documented name as an unknown path (seen live, delivery 810): the same patch goes again with the GET's names
+    const unknown = (seg) => [400, { message: `The target location specified by path segment '${seg}' was not found.` }];
+    let g = fakeFetch({ "PATCH /api/v2/employee/55501": (n) => n === 1 ? unknown("empCatCode") : [200, {}] });
+    let u = await connector(g).execute(planOf("update", body), ctxFor());
+    eq(g.calls.map(c => c.body[0].path), ["empCatCode", "/payAndBenefitInformation/employeeCategoryCode"]); eq(g.calls[1].body[0].value, "FullTime");
+    eq(u, { responseRef: "employee:55501", xref: undefined, warning: "Clearview refused the documented field name; accepted /payAndBenefitInformation/employeeCategoryCode" });
+    g = fakeFetch({ "PATCH /api/v2/employee/55501": (n) => n <= 2 ? unknown("x") : [200, {}] });
+    u = await connector(g).execute(planOf("update", body), ctxFor());
+    eq([g.calls.length, g.calls[2].body[0].path, u.warning], [3, "employeeCategoryCode", "Clearview refused the documented field name; accepted employeeCategoryCode"]);
+    g = fakeFetch({ "PATCH /api/v2/employee/55501": unknown("empCatCode") });
+    let dead = null; try { await connector(g).execute(planOf("update", body), ctxFor()); } catch (e) { dead = e; }
+    eq([g.calls.length, dead.kind], [3, "dead"]); assert(/path segment 'empCatCode' was not found\. Tried 3 spellings of the field name; none accepted$/.test(dead.message), dead.message);
+    g = fakeFetch({ "PATCH /api/v2/employee/55501": [400, { message: "PartTime is not a valid value" }] });
+    dead = null; try { await connector(g).execute(planOf("update", body), ctxFor()); } catch (e) { dead = e; }
+    eq([g.calls.length, dead.kind], [1, "dead"], "any other refusal is final at once");
+    const names = [{ op: "replace", path: "firstName", value: "Ann" }, { op: "replace", path: "lastName", value: "Example" }, { op: "replace", path: "preferredFirstName", value: null }, { op: "replace", path: "email", value: "ann@example.com" }];
+    eq(patchVariants(names).map(v => v.map(o => o.path)), [["firstName", "lastName", "preferredFirstName", "email"],
+       ["/standardInformation/firstName", "/standardInformation/lastName", "/standardInformation/preferredFirstName", "/standardInformation/email"]]);
+    eq(patchVariants(names)[1][3].value, "ann@example.com"); eq(patchVariants([{ op: "replace", path: "x", value: 1 }]).length, 1, "no alternates known: sent once");
     eq([401, 403, 400, 422, 404, 500, 429, 0].map(s => classify(new ClearviewError(s, "m")).kind), ["abort", "abort", "dead", "dead", "dead", "retry", "retry", "retry"]);
     eq(classify(new Error("ECONNRESET")).kind, "retry"); eq(classify(new DeliveryError("waiting", "w")).kind, "waiting");
     let err = null; try { await connector(fakeFetch({ "GET /api/v2/employee/55501": [403, "Forbidden"] })).execute(planOf("terminate", {}), ctxFor()); } catch (e) { err = e; }

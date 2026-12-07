@@ -209,6 +209,8 @@ module.exports = async () => {
                    { op: "replace", path: "preferredFirstName", value: "Annie" }, { op: "replace", path: "email", value: "ann@example.com" }]);
     eq(p.operation, "update"); assert(p.steps.some(x => x.method === "PATCH"), "one PATCH");
     eq([redactForStore(p.payload)[3].value, redactForHash(p.payload)[3].value, redactForStore(p.payload)[0].value, redactForStore(p.payload)[3].path], [EMAIL_MASK, EMAIL_MASK, "Ann", "email"]);
+    const nested = [{ op: "replace", path: "/standardInformation/email", value: "ann@example.com" }, { op: "replace", path: "/standardInformation/firstName", value: "Ann" }];
+    eq([redactForStore(nested)[0].value, redactForHash(nested)[0].value, redactForStore(nested)[1].value], [EMAIL_MASK, EMAIL_MASK, "Ann"], "a nested patch path is masked by its last segment");
     const none = plan(ctxFrom(u, { delivery: { eventType: "Email change" }, event: { eventType: "Email change" }, employment: { preferredName: null } }), { ...u.sensitive, email: null }).plan.payload;
     eq([none.length, none[2]], [3, { op: "replace", path: "preferredFirstName", value: null }], "no email in UKG: left alone; no preferred name: cleared");
     eq([sensitiveNeeds(c), sensitiveNeeds(ctxFrom(u))], [["person"], []]);

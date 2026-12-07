@@ -20,8 +20,9 @@ function redact(value: unknown, maskPay: boolean): unknown {
     if (v === null || v === undefined) return v;
     if (Array.isArray(v)) return v.map(x => walk(x, key));
     if (typeof v === "object") {
-      // a JSON patch operation ({ op, path: "email", value }): the value is masked by what its path names
-      const patched = typeof v.path === "string" && "value" in v ? v.path.replace(/^\//, "").toLowerCase() : null;
+      // a JSON patch operation ({ op, path: "email" or "/standardInformation/email", value }): the value is masked by
+      // what the last segment of its path names
+      const patched = typeof v.path === "string" && "value" in v ? (v.path.split("/").pop() ?? "").toLowerCase() : null;
       const o: Record<string, unknown> = {};
       for (const k of Object.keys(v)) o[k] = walk(v[k], k === "value" && patched ? patched : k.toLowerCase());
       return o;

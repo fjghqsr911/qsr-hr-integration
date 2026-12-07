@@ -44,6 +44,31 @@ const isPrimary = (job: any) => job?.primaryJob === true;
 const stdOf = (detail: any) => detail?.standardInformation ?? detail ?? {};
 const idOf = (detail: any): number | null => { const id = Number(stdOf(detail)?.employeeId); return Number.isInteger(id) && id > 0 ? id : null; };
 
+/*
+  PATCH /employee/{id} is documented as a JSON Patch over Employee.EmployeeUpdate, a flat model: firstName, lastName,
+  preferredFirstName, email, empCatCode (FullTime / PartTime) ... (Clearview's swagger at /swagger/v2/swagger.json, read
+  2026-12-07). Live, Clearview answered the documented `empCatCode` with 400 "The target location specified by path
+  segment 'empCatCode' was not found" (delivery 810, 2026-12-03), so what it patches is not that model. Its GET names
+  the same value payAndBenefitInformation.employeeCategoryCode, and the names and email sit in standardInformation.
+  Until Clearview says which names the PATCH takes, a patch refused for an unknown path is sent again with the GET's
+  names. A refused patch changes nothing, and the delivery note records which spelling was accepted.
+*/
+const PATCH_ALTERNATES: Record<string, string[]> = {
+  empCatCode: ["/payAndBenefitInformation/employeeCategoryCode", "employeeCategoryCode"],
+  firstName: ["/standardInformation/firstName"], lastName: ["/standardInformation/lastName"],
+  preferredFirstName: ["/standardInformation/preferredFirstName"], email: ["/standardInformation/email"]
+};
+const pathNotFound = (e: any) => e instanceof ClearviewError && e.status === 400 && /path segment '[^']*' was not found/i.test(e.message);
+/** The patch as documented, then one copy per alternate spelling (an operation with fewer alternates keeps its last). */
+export function patchVariants(ops: any[]): any[][] {
+  const alternates = (o: any) => PATCH_ALTERNATES[String(o?.path ?? "")] ?? [];
+  const depth = Math.max(0, ...ops.map(o => alternates(o).length));
+  const out: any[][] = [ops];
+  for (let i = 0; i < depth; i++)
+    out.push(ops.map(o => { const a = alternates(o); return a.length ? { ...o, path: a[Math.min(i, a.length - 1)] } : o; }));
+  return out;
+}
+
 export function classify(e: any): DeliveryError {
   if (e instanceof DeliveryError) return e;
   if (e instanceof ClearviewError) {
@@ -56,7 +81,6 @@ export function classify(e: any): DeliveryError {
 
 export class ClearviewConnector implements Connector {
   readonly destination = "clearview";
-  private reportingStoreWarned = false;
   private reads: ClearviewReads;
   constructor(private client: ClearviewClient, private cfg: MapperConfig = DEFAULT_MAPPER_CONFIG, private log: (m: string) => void = () => {}, reads?: ClearviewReads) {
     this.reads = reads ?? new ClearviewApiReads(client);
@@ -172,12 +196,16 @@ export class ClearviewConnector implements Connector {
       }
     }
     if (payload.reportingStoreId) {
-      try { await this.client.patch(company, `/employee/${id}`, [{ op: "replace", path: "reportingStoreId", value: payload.reportingStoreId }]); }
-      catch (e: any) {
-        if (e instanceof ClearviewError && (e.status === 400 || e.status === 422 || e.status === 404)) {
-          if (!this.reportingStoreWarned) { this.log(`reportingStoreId is not patchable: ${e.message}`); this.reportingStoreWarned = true; }
-          warnings.push(`reporting store not changed: ${e.message}`);
-        } else throw e;
+      // Clearview has no call that changes the reporting store of an active employee: only the import and a rehire set
+      // it, Employee.EmployeeUpdate does not carry it and PATCH /employee refused it (its swagger, read 2026-12-07;
+      // deliveries 754 and 756). So the connector looks, and says on the delivery when someone has to change it by hand.
+      try {
+        const now = Number(stdOf(await this.reads.employee(company, id)).reportingStoreId);
+        if (now !== Number(payload.reportingStoreId))
+          warnings.push(`reporting store not changed (Clearview store id ${Number.isFinite(now) ? now : "unknown"}, should be ${payload.reportingStoreId}): the API cannot change it, change it in Clearview`);
+      } catch (e: any) {
+        if (e instanceof ClearviewError && (e.status === 401 || e.status === 403)) throw e;
+        warnings.push("reporting store not checked: change it in Clearview if it is still the previous store");
       }
     }
     return { responseRef, warning: warnings.length ? warnings.join("; ") : undefined, xref };
@@ -226,8 +254,18 @@ export class ClearviewConnector implements Connector {
 
   private async update(company: string, plan: Plan, ctx: DeliveryContext): Promise<ExecuteResult> {
     const { id, xref } = await this.resolveEmployee(company, ctx);
-    await this.client.patch(company, `/employee/${id}`, plan.payload);
-    return { responseRef: `employee:${id}`, xref };
+    const variants: any[] = Array.isArray(plan.payload) ? patchVariants(plan.payload as any[]) : [plan.payload];
+    let refused: any = null;
+    for (let i = 0; i < variants.length; i++) {
+      try {
+        await this.client.patch(company, `/employee/${id}`, variants[i]);
+        if (i === 0) return { responseRef: `employee:${id}`, xref };
+        return { responseRef: `employee:${id}`, xref,
+                 warning: `Clearview refused the documented field name; accepted ${variants[i].map((o: any) => o.path).join(", ")}` };
+      } catch (e) { if (!pathNotFound(e)) throw e; refused = e; }        // a refused patch changed nothing
+    }
+    throw new DeliveryError("dead", variants.length > 1
+      ? `${refused.message} Tried ${variants.length} spellings of the field name; none accepted` : refused.message);
   }
 
   /** Before a create is planned (live only): is the employee already in Clearview? By externalId, else by employeeNumber.

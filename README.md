@@ -296,10 +296,19 @@ does this for pending and failed, never for waiting). Transfers to a non-store (
 record of the employee, and a **rehire** (`PUT /employeeStatus/{id}/rehire`) when it has (`xref` present), whatever the event type.
 `terminate` sends `{terminationDate, terminationReasonId}` (reason 13078 unless the category is mapped). `store` adds the store
 assignment, on a store transfer ends only the open assignment of the store the employee left (`from_store`; other open assignments
-stay, a missing one is a warning) the day before, and tries to patch the reporting store (unverified, warning only if refused).
+stay, a missing one is a warning) the day before. It never changes the reporting store: Clearview has no call for that on an
+active employee (only the import and a rehire set it; `Employee.EmployeeUpdate` does not carry it and `PATCH /employee` refused it
+live), so the connector reads it afterwards and, when it is still the old store, says so on the delivery for someone to change it
+in Clearview.
 `job` promotes the target job (or adds it at the current primary rate and pay type, `salaryHours` 40 when salaried) and demotes
 the old primary. `pay` posts
-the flat v2 body `{effectiveDate, payTypeCode, payRate, salaryHours}` on the primary job. `update` patches `empCatCode`.
+the flat v2 body `{effectiveDate, payTypeCode, payRate, salaryHours}` on the primary job. `update` patches `empCatCode`
+(`FullTime` / `PartTime`) or the names and email, with the field names Clearview documents for `Employee.EmployeeUpdate`
+(its swagger is public at `/swagger/v2/swagger.json`). Live, Clearview refused the documented `empCatCode` as an unknown path
+(delivery 810, 2026-12-03), so a patch refused that way is sent again with the names its GET uses
+(`/payAndBenefitInformation/employeeCategoryCode`, then `employeeCategoryCode`; `/standardInformation/firstName` and so on). A
+refused patch changes nothing; the delivery note records which spelling Clearview accepted, and the delivery is dead when none is.
+Which names the PATCH really takes is a question open with Clearview.
 
 **Mapping discovery.** Codes live in `ref.destination_codes` (`destination_code` = what Clearview calls it, `destination_id` = its
 internal id, `company` = the UKG company whose Clearview organization the row belongs to, empty = shared). Job codes, job ids and
@@ -346,8 +355,8 @@ replacing that one class; the write calls and the New Hires lookups stay as they
    `employeeNumber`? (Decides how created ids resolve; the fallback is employee number, last name noted only.) The rehire body uses
    `jobs[{jobId, payTypeCode, payRate, primaryJob, salaryHours}]` and `storeAssignments[{storeId, employeeNameOnRegister,
    employeeIdOnRegister}]` as Clearview documents; confirm with one UAT rehire.
-2. Reporting store on a transfer: is `reportingStoreId` patchable? The connector tries `PATCH /employee/{id}` and records a warning
-   on the delivery if Clearview refuses it.
+2. Reporting store on a transfer: answered 2026-12-07, it is not changeable through the API (see `store` above). To ask Clearview:
+   how should an integration change it, and which path names does `PATCH /employee/{id}` take?
 3. Required attributes and category codes: `filecontrol?requiredAttributesOnly=true` per organization (listed by `discover`),
    `employeeCategoryCode` for F / P (the `category` code type is reserved and not sent yet), one UAT pay call to confirm the flat
    `yyyy-MM-dd` body fixes Flexspring's 400.

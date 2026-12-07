@@ -174,7 +174,7 @@ export function plan(ctx: DeliveryContext, sensitive: Sensitive, cfg: MapperConf
       steps.push({ method: "POST", path: `/employeeStoreAssignment/${ref}`, body: payload.assignment });
       if (transfer) {
         steps.push({ method: "PUT", path: `/employeeStoreAssignment/${ref}/assignment/${LOOKUP.assignmentId}`, body: { endDate: payload.endPrevious!.endDate }, note: "previous store assignment ended" });
-        steps.push({ method: "PATCH", path: `/employee/${ref}`, body: [{ op: "replace", path: "reportingStoreId", value: sid }], note: "unverified: warning only if Clearview rejects it" });
+        steps.push({ method: "GET", path: `/employee/${ref}`, note: "reporting store still the old one -> warning: the API has no call that changes it, someone changes it in Clearview" });
       }
       return done("store", payload);
     }
@@ -201,7 +201,8 @@ export function plan(ctx: DeliveryContext, sensitive: Sensitive, cfg: MapperConf
     case "update": {
       if (PROFILE_EVENTS.has(ev.eventType)) {
         // a name or the email changed in UKG after the hire: the names and the email as they are now, in one patch
-        // (PATCH /employee/{id} takes the Employee.EmployeeUpdate attributes: firstName, lastName, preferredFirstName, email)
+        // (PATCH /employee/{id} is documented to take the Employee.EmployeeUpdate attributes: firstName, lastName,
+        //  preferredFirstName, email; if Clearview refuses a name the connector retries with the GET's names, see patchVariants)
         const first = (emp.firstName ?? "").trim(), last = (emp.lastName ?? "").trim(), email = (sensitive.email ?? "").trim();
         if (!first || !last) throw new MappingError("first or last name missing in UKG");
         const payload = [{ op: "replace", path: "firstName", value: first }, { op: "replace", path: "lastName", value: last },
