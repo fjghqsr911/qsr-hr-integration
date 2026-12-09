@@ -65,7 +65,7 @@ SELECT d.delivery_id, d.employee_id, d.finished_utc, ec.company_id, ec.employee_
 FROM [out].deliveries d
 OUTER APPLY (SELECT TOP 1 company_id, employee_number, last_name FROM stage.employment_current e
              WHERE e.employee_id = d.employee_id ORDER BY CASE WHEN e.is_home_company = 1 THEN 0 ELSE 1 END) ec
-WHERE d.destination = @destination AND d.action = 'create' AND d.status = 'sent' AND d.response_ref LIKE 'import:%'
+WHERE d.destination = @destination AND d.action = 'create' AND d.status IN ('sent', 'unchanged') AND d.response_ref LIKE 'import:%'
   AND NOT EXISTS (SELECT 1 FROM xref.employees x WHERE x.destination = d.destination AND x.employee_id = d.employee_id)
 ORDER BY d.finished_utc;`;
 
@@ -218,16 +218,17 @@ export class SqlDeliveryStore implements DeliveryStore {
       .query(`SET XACT_ABORT ON; BEGIN TRANSACTION; ${PAYLOAD_UPSERT_SQL} COMMIT TRANSACTION;`);
   }
 
-  async markSent(id: number, hash: Buffer, operation: string, responseRef: string | null, warning: string | null): Promise<void> {
+  async markSent(id: number, hash: Buffer, operation: string, responseRef: string | null, warning: string | null, status: "sent" | "unchanged" = "sent"): Promise<void> {
     const tx = new sql.Transaction(this.pool);
     await tx.begin();
     try {
       const req = new sql.Request(tx).input("id", sql.BigInt, id).input("hash", sql.Binary, hash)
         .input("ref", sql.NVarChar(64), responseRef ? responseRef.slice(0, 64) : null).input("warn", sql.NVarChar(300), warning ? warning.slice(0, 300) : null)
-        .input("destination", sql.VarChar(20), this.destination).input("operation", sql.VarChar(30), operation);
+        .input("destination", sql.VarChar(20), this.destination).input("operation", sql.VarChar(30), operation)
+        .input("status", sql.VarChar(20), status === "unchanged" ? "unchanged" : "sent");
       await req.query(`
         DECLARE @employeeId varchar(20) = (SELECT employee_id FROM [out].deliveries WHERE delivery_id = @id);
-        UPDATE [out].deliveries SET status = 'sent', mode_at_send = 'live', payload_hash = @hash, finished_utc = SYSUTCDATETIME(),
+        UPDATE [out].deliveries SET status = @status, mode_at_send = 'live', payload_hash = @hash, finished_utc = SYSUTCDATETIME(),
                attempts = attempts + 1, response_ref = @ref, last_error = @warn WHERE delivery_id = @id;
         ${LAST_SENT_UPSERT_SQL}`);
       await tx.commit();

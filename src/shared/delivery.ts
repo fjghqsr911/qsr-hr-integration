@@ -87,14 +87,16 @@ export type PlanOutcome =
 /** Thrown by a connector's plan() when a code has no mapping or a value fails validation: the delivery is dead at once. */
 export class MappingError extends Error {}
 
-/** Thrown by a connector's execute() to classify a failure (the runner treats any other error as transient). */
+/** Thrown by a connector's execute() to classify a failure (the runner treats any other error as transient).
+ *  "review" is not a failed call: the destination's own record contradicts the change, so a person decides. */
 export class DeliveryError extends Error {
-  constructor(public kind: "retry" | "dead" | "waiting" | "abort", message: string) { super(message); }
+  constructor(public kind: "retry" | "dead" | "waiting" | "abort" | "review", message: string) { super(message); }
 }
 
 export interface ExecuteResult {
   responseRef: string | null;
   warning?: string;                                                  // recorded in last_error, delivery still sent
+  nothingSent?: boolean;                                             // the destination already had it: no write made (status unchanged, not sent)
   xref?: { externalId: string; source: "created" | "matched" } & XrefIds;      // destination id(s) learned on the way
 }
 
@@ -113,6 +115,10 @@ export interface Connector {
   /** Optional, live only, before a create is planned without an xref: look the employee up at the destination so an
    *  employee it already has (return from leave, rehire, a hire the previous integration created) is rehired, not imported twice. */
   resolveExisting?(ctx: DeliveryContext): Promise<({ externalId: string; source: "matched" } & XrefIds) | null>;
+  /** Optional, live only, before a delivery with a stored xref is planned: is that id still this employee at the
+   *  destination, for the delivery's company? Returns the id to use (the stored one, or the one found instead), or null
+   *  when the destination has no such employee for that company. */
+  verifyXref?(ctx: DeliveryContext): Promise<string | null>;
 }
 
 export interface QueueStats { pending: number; waiting: number; failed: number; dead: number; oldestPendingMinutes: number | null; }
@@ -126,7 +132,8 @@ export interface DeliveryStore {
   markShadow(deliveryId: number, hash: Buffer, storedPayload: string, operation: string): Promise<void>;
   /** The masked copy of what a live delivery built, kept where the shadow copies are (same retention). */
   savePayload(deliveryId: number, storedPayload: string): Promise<void>;
-  markSent(deliveryId: number, hash: Buffer, operation: string, responseRef: string | null, warning: string | null): Promise<void>;
+  /** status "unchanged": the connector found the destination already in that state and wrote nothing (last_sent is still recorded). */
+  markSent(deliveryId: number, hash: Buffer, operation: string, responseRef: string | null, warning: string | null, status?: "sent" | "unchanged"): Promise<void>;
   markUnchanged(deliveryId: number, hash: Buffer): Promise<void>;
   markFailed(deliveryId: number, attempts: number, nextAttemptUtc: Date, error: string): Promise<void>;
   markDead(deliveryId: number, attempts: number, error: string): Promise<void>;
@@ -235,6 +242,20 @@ export async function runDeliveries(store: DeliveryStore, connector: Connector, 
       }
 
       try {
+        // a stored id is checked against the destination first. xref.employees has one row per employee, not per company, so
+        // for someone with records in two organizations it can hold the other organization's id: that id is not found here,
+        // and the employee is then looked up in this organization. Not there at all -> the delivery goes on without an id
+        // (a create is planned as an import, anything else waits) and the stored row is left for the other organization.
+        if (live && ctx.xref && connector.verifyXref) {
+          calls++;
+          const id = await connector.verifyXref(ctx);
+          if (id === null) { log(`delivery ${d.deliveryId}: stored ${destination} id not found for company ${company}`); ctx.xref = null; }
+          else if (id !== ctx.xref.externalId) {
+            await store.upsertXref(destination, d.employeeId, id, "matched");
+            ctx.xref = { ...ctx.xref, externalId: id, source: "matched" };
+            log(`delivery ${d.deliveryId}: stored ${destination} id replaced by the one found for company ${company}`);
+          }
+        }
         // live create without an xref: ask the destination first, so someone it already has is rehired rather than imported again
         if (live && !ctx.xref && d.action === "create" && connector.resolveExisting) {
           calls++;
@@ -266,8 +287,8 @@ export async function runDeliveries(store: DeliveryStore, connector: Connector, 
         calls++;
         const result = await connector.execute(plan, ctx);
         if (result.xref) { await store.upsertXref(destination, d.employeeId, result.xref.externalId, result.xref.source, result.xref); ctx.xref = { ...ctx.xref, ...result.xref }; }
-        await store.markSent(d.deliveryId, hash, plan.operation, result.responseRef, result.warning ?? null);
-        r.sent++;
+        await store.markSent(d.deliveryId, hash, plan.operation, result.responseRef, result.warning ?? null, result.nothingSent ? "unchanged" : "sent");
+        if (result.nothingSent) r.unchanged++; else r.sent++;
       } catch (e: any) {
         if (e instanceof MappingError) {
           await store.markDead(d.deliveryId, d.attempts, errorText(e)); r.dead++; stop();
@@ -277,6 +298,7 @@ export async function runDeliveries(store: DeliveryStore, connector: Connector, 
         const kind: DeliveryError["kind"] = e instanceof DeliveryError ? e.kind : "retry";
         const msg = errorText(e);
         if (kind === "abort") { aborted = msg; error(`${destination}: run aborted, rows untouched: ${msg}`); break; }
+        if (kind === "review") { await store.markReview(d.deliveryId, msg); r.review++; stop(); continue; }
         if (kind === "waiting") {
           await store.markWaiting(d.deliveryId, new Date(now().getTime() + WAITING_DELAY_MS), msg); r.waiting++; stop(); continue;
         }

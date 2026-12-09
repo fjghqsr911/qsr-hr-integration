@@ -239,6 +239,7 @@ Run manually in the Azure portal Query editor on `sqldb-hrint`; each is safe to 
 | `30-ukg-changed-at.sql` | Adds `stage.employment_current.ukg_changed_at` (UKG `dateTimeChanged` of the employment record, Eastern local as given). The nightly refreshes an employee whose stamp differs from the stored one (see the nightly job, step 3). The app works with or without the column and starts using it at its next run; no grants needed (the table grants cover it). Safe to rerun |
 | `31-mark-for-refresh.sql` | Forces a full refresh of chosen employees at the next nightly: sets their stored stamp to 2000-01-01 (`@employee_numbers`, comma list, empty as written = nothing marked) and lists what it marked. Deliveries for anything new follow store mode and the 60-day history rule |
 | `32-purge-crosswalk.sql` | The monthly purge also deletes the purged employees' `xref.employees` rows (same procedure as in script 23 plus one line; script 23 carries the line too). Then clears the rows the 2026-12-01 purge left behind, only if their number equals `@expected` (37) and none has a delivery; otherwise it stops and deletes nothing. Clears the monitor's "Crosswalk IDs belong to known employees" warning |
+| `33-resend-skipped-hires.sql` | One-off for the import fault of 2026-12-07 to 12-09: sets the new hire deliveries marked sent with the note "already in Clearview staging (Approved)" back to pending and removes their `out.last_sent` import record, so the next Clearview run sends them. **Deploy the fixed app first.** Lists what it queues; stops at more than `@max` (15); safe to rerun and safe when the hire was meanwhile entered by hand (the connector finds the employee and sends nothing) |
 | `tools/loa-report-to-sql.py` | Converts the LOA History report export (.xlsx) into an `EXEC stage.usp_import_leave_periods` script holding employee numbers and dates only. `python -I loa-report-to-sql.py report.xlsx out.sql [--dry-run] [--no-rebuild]` |
 
 Leave rollout, in one sitting away from :05 past 10/14/18/22 UTC: run 23, then the updated 11, then a dry-run of the
@@ -279,7 +280,17 @@ request, stores a masked copy in `out.shadow_payloads` (DOB `****-**-**`, SIN `*
 up appear as `$lookup:…`) and marks the delivery `shadow`, so unmapped codes, missing SINs and bad dates surface before anything is
 sent. Live stores the same masked copy first (marked `live`, so the monitor shows what was built whatever the outcome), checks the payload hash against `out.last_sent` (`unchanged` when equal), GETs before every write (an assignment, job or
 termination that is already there is not sent twice), sends, then records `last_sent`, `response_ref` and any Clearview id learned
-on the way in `xref.employees`.
+on the way in `xref.employees`. **`sent` means the hub made the change.** When the GET shows Clearview already had it (already
+terminated on that date, already active, pay row or job or assignment already there, import already awaiting approval) nothing is
+written and the delivery is `unchanged`, with the reason as its note (since 2026-12-09; before that these showed as `sent`).
+
+**The stored Clearview id is checked first** (live only, `verifyXref`). `xref.employees` has one row per employee, not per
+company, so for someone with records in both Tim Hortons companies it can hold the other organization's id, which this
+organization answers with 404 (delivery 840; 38 active employees on 2026-12-08). The connector reads the employee under the stored
+id; on a 404, or when that record carries another employee number, it looks the employee up in the delivery's organization by UKG
+id and by employee number and stores the id it finds. Not there at all: the delivery goes on without an id (a create is an import,
+anything else is `waiting`) and the stored row is left for the other organization. The row then follows whichever organization
+was sent to last, at the cost of one extra lookup; a company column in the key would end that.
 
 **Statuses.** Besides the existing ones: `waiting` = the employee is not in Clearview yet (import not approved by Payroll, or an
 employee Flexspring never created); retried hourly without counting an attempt, alerted as `[delivery] waiting: …` after
@@ -294,7 +305,14 @@ does this for pending and failed, never for waiting). Transfers to a non-store (
 **Per action.** `create` is an **import** (`POST /employee/import` into Clearview's staging area, Flexspring's proven minimum plus
 `preferredFirstName` and `externalId` = UKG employee ID; Payroll adds the employee, no `xref` until then) when Clearview has no
 record of the employee, and a **rehire** (`PUT /employeeStatus/{id}/rehire`) when it has (`xref` present), whatever the event type.
-`terminate` sends `{terminationDate, terminationReasonId}` (reason 13078 unless the category is mapped). `store` adds the store
+Before the import the connector looks for the employee by UKG id and by employee number (found: nothing imported) and asks for
+the import status of the number: only `AwaitingApproval` means it is already in the staging area. **`Approved` proves nothing**:
+Clearview answers it for most numbers nobody ever imported (5000, 987654 ... in both organizations, 2026-12-08). Taking it as
+"already imported" marked six hires sent that never reached Clearview (2026-12-07 to 12-09; `33-resend-skipped-hires.sql`).
+`terminate` sends `{terminationDate, terminationReasonId}` (reason 13078 unless the category is mapped). A termination dated on
+or before the hire or last rehire date Clearview holds is not sent: Clearview refuses it ("The termination date cannot precede
+the hire date"; delivery 876, a rehire in Clearview that UKG does not have, and delivery 900, hired and ended the same day), so
+the delivery becomes `review` with both dates for a person to settle. `store` adds the store
 assignment, on a store transfer ends only the open assignment of the store the employee left (`from_store`; other open assignments
 stay, a missing one is a warning) the day before. It never changes the reporting store: Clearview has no call for that on an
 active employee (only the import and a rehire set it; `Employee.EmployeeUpdate` does not carry it and `PATCH /employee` refused it
@@ -302,11 +320,12 @@ live), so the connector reads it afterwards and, when it is still the old store,
 in Clearview.
 `job` promotes the target job (or adds it at the current primary rate and pay type, `salaryHours` 40 when salaried) and demotes
 the old primary. `pay` posts
-the flat v2 body `{effectiveDate, payTypeCode, payRate, salaryHours}` on the primary job. `update` patches `empCatCode`
-(`FullTime` / `PartTime`) or the names and email, with the field names Clearview documents for `Employee.EmployeeUpdate`
-(its swagger is public at `/swagger/v2/swagger.json`). Live, Clearview refused the documented `empCatCode` as an unknown path
-(delivery 810, 2026-12-03), so a patch refused that way is sent again with the names its GET uses
-(`/payAndBenefitInformation/employeeCategoryCode`, then `employeeCategoryCode`; `/standardInformation/firstName` and so on). A
+the flat v2 body `{effectiveDate, payTypeCode, payRate, salaryHours}` on the primary job. `update` patches the employee category
+(`FullTime` / `PartTime`) or the names and email. Clearview documents the field names of `Employee.EmployeeUpdate` for this
+(its swagger is public at `/swagger/v2/swagger.json`), but live it refused the documented `empCatCode` as an unknown path
+(delivery 810, 2026-12-03) and accepted `employeeCategoryCode` on every update since, so that name is sent first. A patch refused
+as an unknown path is sent again with the other spellings (`empCatCode`, then `/payAndBenefitInformation/employeeCategoryCode`;
+for the names and email `/standardInformation/firstName` and so on). A
 refused patch changes nothing; the delivery note records which spelling Clearview accepted, and the delivery is dead when none is.
 Which names the PATCH really takes is a question open with Clearview.
 

@@ -52,14 +52,16 @@ const idOf = (detail: any): number | null => { const id = Number(stdOf(detail)?.
   the same value payAndBenefitInformation.employeeCategoryCode, and the names and email sit in standardInformation.
   Until Clearview says which names the PATCH takes, a patch refused for an unknown path is sent again with the GET's
   names. A refused patch changes nothing, and the delivery note records which spelling was accepted.
+  Every full-time / part-time update since (2026-12-07 to 12-09, some fifteen deliveries) was accepted as the flat
+  `employeeCategoryCode` after two refusals, so the mapper now sends that name and the other two are the fallbacks.
 */
 const PATCH_ALTERNATES: Record<string, string[]> = {
-  empCatCode: ["/payAndBenefitInformation/employeeCategoryCode", "employeeCategoryCode"],
+  employeeCategoryCode: ["empCatCode", "/payAndBenefitInformation/employeeCategoryCode"],
   firstName: ["/standardInformation/firstName"], lastName: ["/standardInformation/lastName"],
   preferredFirstName: ["/standardInformation/preferredFirstName"], email: ["/standardInformation/email"]
 };
 const pathNotFound = (e: any) => e instanceof ClearviewError && e.status === 400 && /path segment '[^']*' was not found/i.test(e.message);
-/** The patch as documented, then one copy per alternate spelling (an operation with fewer alternates keeps its last). */
+/** The patch as planned, then one copy per alternate spelling (an operation with fewer alternates keeps its last). */
 export function patchVariants(ops: any[]): any[][] {
   const alternates = (o: any) => PATCH_ALTERNATES[String(o?.path ?? "")] ?? [];
   const depth = Math.max(0, ...ops.map(o => alternates(o).length));
@@ -131,13 +133,17 @@ export class ClearviewConnector implements Connector {
 
   private async import(company: string, plan: Plan, ctx: DeliveryContext): Promise<ExecuteResult> {
     const emp = ctx.employment!;
-    const existing = await this.reads.employeeByExternalId(company, emp.employeeId);
-    const id = idOf(existing);
-    if (id) return { responseRef: `employee:${id}`, warning: "already in Clearview: xref recorded, nothing imported", xref: { externalId: String(id), source: "matched" } };
     const number = emp.employeeNumber!;
+    // already an employee of this organization (by the UKG id, else by the employee number): nothing to import
+    const id = idOf(await this.reads.employeeByExternalId(company, emp.employeeId)) ?? idOf(await this.reads.employeeByNumber(company, number));
+    if (id) return { responseRef: `employee:${id}`, warning: "already in Clearview: xref recorded, nothing imported", nothingSent: true, xref: { externalId: String(id), source: "matched" } };
+    // Only "AwaitingApproval" means the import is sitting in the staging area. Clearview answers "Approved" for most
+    // numbers nobody ever imported (5000, 987654 ... in both organizations, 2026-12-08), and the connector used to take
+    // that as staged: six hires were marked sent and never imported. An approved import is an employee, found above.
     const status = await this.client.getOrNull<string>(company, `/employee/import/${encodeURIComponent(number)}/status`);
     const staged = typeof status === "string" ? status : (status as any)?.status ?? (status as any)?.importStatus ?? null;
-    if (staged && !/rejected|notfound/i.test(String(staged))) return { responseRef: `import:${number}`, warning: `already in Clearview staging (${staged})` };
+    if (staged && /awaiting/i.test(String(staged)))
+      return { responseRef: `import:${number}`, warning: `already in Clearview staging (${staged}): waiting for Payroll to add it`, nothingSent: true };
     await this.client.post(company, "/employee/import", plan.payload);
     return { responseRef: `import:${number}` };
   }
@@ -146,7 +152,7 @@ export class ClearviewConnector implements Connector {
     const { id, xref } = await this.resolveEmployee(company, ctx);
     const detail = await this.reads.employee(company, id);
     const payload: any = plan.payload;
-    if (isActive(stdOf(detail).status)) return { responseRef: `employee:${id}`, warning: "already active in Clearview; rehire not sent", xref };
+    if (isActive(stdOf(detail).status)) return { responseRef: `employee:${id}`, warning: "already active in Clearview; rehire not sent", nothingSent: true, xref };
     const termDate = detail?.terminationInformation?.terminationDate ?? null;
     if (termDate && String(payload.rehireDate) <= String(termDate).slice(0, 10))
       throw new DeliveryError("dead", `rehire date ${payload.rehireDate} is not after the Clearview termination date ${String(termDate).slice(0, 10)}`);
@@ -160,10 +166,21 @@ export class ClearviewConnector implements Connector {
     const payload: any = plan.payload;
     if (!isActive(stdOf(detail).status)) {
       const termDate = String(detail?.terminationInformation?.terminationDate ?? "").slice(0, 10);
-      if (termDate === payload.terminationDate) return { responseRef: `terminate:${id}`, warning: "already terminated in Clearview on this date", xref };
+      if (termDate === payload.terminationDate) return { responseRef: `terminate:${id}`, warning: "already terminated in Clearview on this date", nothingSent: true, xref };
       await this.client.put(company, `/employeeStatus/${id}/terminate`, payload);
       return { responseRef: `terminate:${id}`, warning: termDate ? `termination date changed from ${termDate}` : undefined, xref };
     }
+    // Clearview refuses a termination dated on or before the day its own record says the employee started ("The
+    // termination date cannot precede the hire date": delivery 876, a rehire in Clearview that UKG does not have, and
+    // delivery 900, hired and ended the same day). The two systems disagree, so it goes to a person with both dates.
+    const std = stdOf(detail);
+    const day = (v: unknown) => { const s = String(v ?? "").slice(0, 10); return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : ""; };
+    const hired = day(std.hireDate), rehired = day(std.lastRehireDate);
+    const started = rehired > hired ? rehired : hired;
+    const ending = day(payload.terminationDate);
+    if (started && ending && ending <= started)
+      throw new DeliveryError("review", `termination date ${ending} is ${ending === started ? "the same day as" : "before"} the ${rehired > hired ? "rehire" : "hire"} date ` +
+        `Clearview has (${started}); Clearview refuses that. End the employee in Clearview by hand, or correct the dates`);
     await this.client.post(company, `/employeeStatus/${id}/terminate`, payload);
     return { responseRef: `terminate:${id}`, xref };
   }
@@ -175,10 +192,12 @@ export class ClearviewConnector implements Connector {
     const open = (a: any) => !a?.endDate;
     const warnings: string[] = [];
     let responseRef: string | null = null;
+    let wrote = false;
     const already = list.find(a => Number(a.storeId) === Number(payload.assignment.storeId) && open(a));
     if (already) { warnings.push("store assignment already present"); responseRef = `assignment:${already.assignmentId}`; }
     else {
       const created = await this.client.post(company, `/employeeStoreAssignment/${id}`, payload.assignment);
+      wrote = true;
       responseRef = `assignment:${created?.assignmentId ?? "new"}`;
     }
     if (payload.endPrevious) {
@@ -193,6 +212,7 @@ export class ClearviewConnector implements Connector {
       for (const a of previous) {
         await this.client.put(company, `/employeeStoreAssignment/${id}/assignment/${a.assignmentId}`,
           { storeId: a.storeId, startDate: String(a.startDate).slice(0, 10), endDate: prev.endDate, nameOnRegister: a.employeeNameOnRegister ?? null, idOnRegister: a.idOnRegister ?? null });
+        wrote = true;
       }
     }
     if (payload.reportingStoreId) {
@@ -208,7 +228,7 @@ export class ClearviewConnector implements Connector {
         warnings.push("reporting store not checked: change it in Clearview if it is still the previous store");
       }
     }
-    return { responseRef, warning: warnings.length ? warnings.join("; ") : undefined, xref };
+    return { responseRef, warning: warnings.length ? warnings.join("; ") : undefined, xref, ...(wrote ? {} : { nothingSent: true }) };
   }
 
   private async job(company: string, plan: Plan, ctx: DeliveryContext): Promise<ExecuteResult> {
@@ -218,7 +238,7 @@ export class ClearviewConnector implements Connector {
     const primary = jobs.find(j => isPrimary(j) && isActive(j.jobStatus)) ?? jobs.find(isPrimary) ?? null;
     const target = jobs.find(j => Number(j.jobCode) === Number(payload.add.jobCode) || (payload.promote.jobId && Number(j.jobId) === Number(payload.promote.jobId))) ?? null;
     if (target && primary && Number(target.jobId) === Number(primary.jobId) && isActive(target.jobStatus))
-      return { responseRef: `job:${target.jobId}`, warning: "already the primary job in Clearview", xref };
+      return { responseRef: `job:${target.jobId}`, warning: "already the primary job in Clearview", nothingSent: true, xref };
     let responseRef: string;
     if (target) {
       await this.client.put(company, `/employeeJob/${id}/job/${target.jobId}`, { primaryJob: true, jobStatus: "A" });
@@ -244,7 +264,7 @@ export class ClearviewConnector implements Connector {
     if (!primary) throw new DeliveryError("dead", "no primary job in Clearview to attach the pay change to");
     const existing = (primary.payRates ?? []).find((p: any) => String(p.effectiveDate ?? "").slice(0, 10) === payload.effectiveDate) ?? null;
     if (existing) {
-      if (Number(existing.payRate) === Number(payload.payRate)) return { responseRef: `pay:${existing.payId}`, warning: "pay row already present with this rate", xref };
+      if (Number(existing.payRate) === Number(payload.payRate)) return { responseRef: `pay:${existing.payId}`, warning: "pay row already present with this rate", nothingSent: true, xref };
       await this.client.put(company, `/employeeJob/${id}/job/${primary.jobId}/pay/${existing.payId}`, payload);
       return { responseRef: `pay:${existing.payId}`, xref };
     }
@@ -261,7 +281,7 @@ export class ClearviewConnector implements Connector {
         await this.client.patch(company, `/employee/${id}`, variants[i]);
         if (i === 0) return { responseRef: `employee:${id}`, xref };
         return { responseRef: `employee:${id}`, xref,
-                 warning: `Clearview refused the documented field name; accepted ${variants[i].map((o: any) => o.path).join(", ")}` };
+                 warning: `Clearview refused the first field name; accepted ${variants[i].map((o: any) => o.path).join(", ")}` };
       } catch (e) { if (!pathNotFound(e)) throw e; refused = e; }        // a refused patch changed nothing
     }
     throw new DeliveryError("dead", variants.length > 1
@@ -284,6 +304,29 @@ export class ClearviewConnector implements Connector {
       if (!id2) return null;
       if (!sameName(stdOf(byNumber).lastName, emp.lastName)) this.log(`employee ${emp.employeeId}: linked by employeeNumber before create; last name differs from Clearview (name change?)`);
       return { externalId: String(id2), source: "matched" };
+    } catch (e) { throw classify(e); }
+  }
+
+  /** Before a delivery with a stored Clearview id is planned (live only): is that id this employee, in the organization of
+   *  the delivery's company? xref.employees has one row per employee, so for someone with records in both Tim Hortons
+   *  companies it can hold the other organization's id, which this organization answers with 404 (delivery 840; 38
+   *  active employees on 2026-12-08). Then, or when the record under that id carries another employee number, the
+   *  employee is looked up here by the UKG id and the employee number. Returns the id to use; null = not in this organization. */
+  async verifyXref(ctx: DeliveryContext): Promise<string | null> {
+    const emp = ctx.employment, stored = Number(ctx.xref?.externalId);
+    if (!emp || !ctx.xref) return null;
+    if (!Number.isInteger(stored) || stored <= 0) return ctx.xref.externalId;
+    const company = emp.companyId ?? "";
+    try {
+      let detail: any = null;
+      try { detail = await this.reads.employee(company, stored); }
+      catch (e) { if (!(e instanceof ClearviewError && e.status === 404)) throw e; }
+      const number = String(stdOf(detail).employeeNumber ?? "").trim();
+      const same = !!detail && (!number || !emp.employeeNumber || number === emp.employeeNumber);
+      if (same) return String(stored);
+      const found = await this.resolveExisting({ ...ctx, xref: null });
+      if (found) return found.externalId;
+      return detail ? String(stored) : null;                              // a record is there and nothing better was found: keep it
     } catch (e) { throw classify(e); }
   }
 

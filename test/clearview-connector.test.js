@@ -142,10 +142,42 @@ module.exports = async () => {
     eq(seq(f), ["GET /employee/55501", "POST /employeeStatus/55501/terminate"]); eq(f.calls[1].body, payload); eq(r, { responseRef: "terminate:55501", xref: undefined });
     f = fakeFetch({ "GET /api/v2/employee/55501": [200, emp("Inactive", { terminationInformation: { terminationDate: "2026-10-18" } })] });
     r = await connector(f).execute(planOf("terminate", payload), ctxFor());
-    eq(seq(f), ["GET /employee/55501"]); eq(r.warning, "already terminated in Clearview on this date");
+    eq(seq(f), ["GET /employee/55501"]); eq(r.warning, "already terminated in Clearview on this date"); eq(r.nothingSent, true, "nothing was written: recorded as unchanged");
     f = fakeFetch({ "GET /api/v2/employee/55501": [200, emp("I", { terminationInformation: { terminationDate: "2026-10-10" } })], "PUT /api/v2/employeeStatus/55501/terminate": [200, {}] });
     r = await connector(f).execute(planOf("terminate", payload), ctxFor());
-    eq(seq(f), ["GET /employee/55501", "PUT /employeeStatus/55501/terminate"]); eq(r.warning, "termination date changed from 2026-10-10");
+    eq(seq(f), ["GET /employee/55501", "PUT /employeeStatus/55501/terminate"]); eq(r.warning, "termination date changed from 2026-10-10"); eq(r.nothingSent, undefined);
+  });
+
+  await test("connector: terminate - a date on or before the hire / rehire date Clearview has -> review with both dates and no write (deliveries 876, 900); the day after -> POST", async () => {
+    const at = (std) => fakeFetch({ "GET /api/v2/employee/55501": [200, { standardInformation: { employeeId: 55501, status: "A", employeeNumber: "100234", ...std } }], "POST /api/v2/employeeStatus/55501/terminate": [200, {}] });
+    const go = async (f, date) => { try { return await connector(f).execute(planOf("terminate", { terminationDate: date, terminationReasonId: 13078 }), ctxFor()); } catch (e) { return e; } };
+    let f = at({ hireDate: "2026-11-25", lastRehireDate: null });
+    let e = await go(f, "2026-11-25");
+    eq([e.kind, seq(f).length], ["review", 1], "hired and ended the same day: Clearview refuses it, so it is not sent");
+    eq(e.message, "termination date 2026-11-25 is the same day as the hire date Clearview has (2026-11-25); Clearview refuses that. End the employee in Clearview by hand, or correct the dates");
+    f = at({ hireDate: "2025-11-05T00:00:00", lastRehireDate: "2026-12-04T00:00:00" });
+    e = await go(f, "2026-11-23");
+    eq([e.kind, seq(f).length], ["review", 1]); assert(/^termination date 2026-11-23 is before the rehire date Clearview has \(2026-12-04\)/.test(e.message), e.message);
+    f = at({ hireDate: "2026-11-25" });
+    const r = await go(f, "2026-11-26");
+    eq(seq(f), ["GET /employee/55501", "POST /employeeStatus/55501/terminate"]); eq([r.responseRef, r.nothingSent], ["terminate:55501", undefined]);
+  });
+
+  await test("connector: verifyXref - stored id found here -> kept; 404 (the other organization's id, delivery 840) -> looked up by UKG id then employee number; nowhere -> null; another employee number under the id -> looked up, kept when nothing better", async () => {
+    const other = (number) => ({ standardInformation: { employeeId: 66602, status: "A", lastName: "Example", employeeNumber: number } });
+    let f = fakeFetch({ "GET /api/v2/employee/55501": [200, emp("Active")] });
+    eq(await connector(f).verifyXref(ctxFor()), "55501"); eq(seq(f), ["GET /employee/55501"], "one read when the id is right");
+    f = fakeFetch({ "GET /api/v2/employee/employeeNumber/100234": [200, other("100234")] });
+    eq(await connector(f).verifyXref(ctxFor()), "66602");
+    eq(seq(f), ["GET /employee/55501", "GET /employee/externalId/EWLTH200NRY0", "GET /employee/employeeNumber/100234"]);
+    eq(await connector(fakeFetch({})).verifyXref(ctxFor()), null, "not in this organization at all");
+    f = fakeFetch({ "GET /api/v2/employee/55501": [200, other("999999")] });
+    eq(await connector(f).verifyXref(ctxFor()), "55501", "another number under the id and nobody found by ours: the stored id stays");
+    f = fakeFetch({ "GET /api/v2/employee/55501": [200, { standardInformation: { employeeId: 55501, status: "A", employeeNumber: "999999" } }], "GET /api/v2/employee/employeeNumber/100234": [200, other("100234")] });
+    eq(await connector(f).verifyXref(ctxFor()), "66602");
+    eq(await connector(fakeFetch({})).verifyXref(ctxFor({ xref: null })), null);
+    let err = null; try { await connector(fakeFetch({ "*": [401, ""] })).verifyXref(ctxFor()); } catch (x) { err = x; }
+    eq(err.kind, "abort");
   });
 
   await test("connector: employee lookup without xref - externalId, then employeeNumber (matched xref; a different last name links with a note); unknown -> waiting", async () => {
@@ -278,21 +310,29 @@ module.exports = async () => {
     eq(err.kind, "dead");
   });
 
-  await test("connector: import - externalId GET, staging status GET, then POST; already in staging or already an employee -> no POST", async () => {
+  await test("connector: import - externalId GET, employeeNumber GET, staging status GET, then POST; only AwaitingApproval is staged (Approved for a number nobody imported -> POST); already an employee -> no POST", async () => {
     const payload = { standardInformation: { firstName: "Ann", birthDate: `${FAKE_YEAR}-07-14` }, payAndBenefitInformation: { employeeNumber: "100234", sin: SIN }, additionalInformation: { externalId: "EWLTH200NRY0" } };
     let f = fakeFetch({ "POST /api/v2/employee/import": [200, ""] });
     let r = await connector(f).execute(planOf("import", payload), ctxFor({ xref: null }));
-    eq(seq(f), ["GET /employee/externalId/EWLTH200NRY0", "GET /employee/import/100234/status", "POST /employee/import"]);
-    eq(f.calls[2].body, payload); eq(r, { responseRef: "import:100234" });
+    eq(seq(f), ["GET /employee/externalId/EWLTH200NRY0", "GET /employee/employeeNumber/100234", "GET /employee/import/100234/status", "POST /employee/import"]);
+    eq(f.calls[3].body, payload); eq(r, { responseRef: "import:100234" });
     f = fakeFetch({ "GET /api/v2/employee/import/100234/status": [200, "AwaitingApproval"] });
     r = await connector(f).execute(planOf("import", payload), ctxFor({ xref: null }));
-    eq(seq(f).length, 2); eq(r, { responseRef: "import:100234", warning: "already in Clearview staging (AwaitingApproval)" });
+    eq(seq(f).length, 3); eq(r, { responseRef: "import:100234", warning: "already in Clearview staging (AwaitingApproval): waiting for Payroll to add it", nothingSent: true });
+    // Clearview answers "Approved" for most numbers nobody ever imported (seen live 2026-12-08; six hires were skipped on it)
+    f = fakeFetch({ "GET /api/v2/employee/import/100234/status": [200, "Approved"], "POST /api/v2/employee/import": [200, ""] });
+    r = await connector(f).execute(planOf("import", payload), ctxFor({ xref: null }));
+    eq(seq(f)[3], "POST /employee/import", "Approved without an employee is not proof of an import"); eq(r, { responseRef: "import:100234" });
     f = fakeFetch({ "GET /api/v2/employee/import/100234/status": [200, "RejectedOrNotFound"], "POST /api/v2/employee/import": [200, ""] });
     r = await connector(f).execute(planOf("import", payload), ctxFor({ xref: null }));
-    eq(seq(f).length, 3, "RejectedOrNotFound means not staged: import");
+    eq(seq(f).length, 4, "RejectedOrNotFound means not staged: import");
     f = fakeFetch({ "GET /api/v2/employee/externalId/EWLTH200NRY0": [200, emp("Active")] });
     r = await connector(f).execute(planOf("import", payload), ctxFor({ xref: null }));
-    eq(seq(f).length, 1); eq(r.xref, { externalId: "55501", source: "matched" }); eq(r.responseRef, "employee:55501");
+    eq(seq(f).length, 1); eq(r.xref, { externalId: "55501", source: "matched" }); eq([r.responseRef, r.nothingSent], ["employee:55501", true]);
+    f = fakeFetch({ "GET /api/v2/employee/employeeNumber/100234": [200, emp("Active")], "POST /api/v2/employee/import": [200, ""] });
+    r = await connector(f).execute(planOf("import", payload), ctxFor({ xref: null }));
+    eq(seq(f), ["GET /employee/externalId/EWLTH200NRY0", "GET /employee/employeeNumber/100234"], "already an employee by number (entered by hand): no import");
+    eq([r.responseRef, r.nothingSent, r.xref.externalId], ["employee:55501", true, "55501"]);
   });
 
   await test("connector: rehire - GET; active -> no write; rehire date on or before the Clearview termination -> dead; else PUT", async () => {
@@ -302,7 +342,7 @@ module.exports = async () => {
     eq(seq(f), ["GET /employee/55501", "PUT /employeeStatus/55501/rehire"]); eq(f.calls[1].body, payload); eq(r.responseRef, "rehire:55501");
     f = fakeFetch({ "GET /api/v2/employee/55501": [200, emp("Active")] });
     r = await connector(f).execute(planOf("rehire", payload), ctxFor());
-    eq(seq(f).length, 1); eq(r.warning, "already active in Clearview; rehire not sent");
+    eq(seq(f).length, 1); eq([r.warning, r.nothingSent], ["already active in Clearview; rehire not sent", true]);
     f = fakeFetch({ "GET /api/v2/employee/55501": [200, emp("Inactive", { terminationInformation: { terminationDate: "2026-11-10" } })] });
     let err = null; try { await connector(f).execute(planOf("rehire", payload), ctxFor()); } catch (e) { err = e; }
     eq([err.kind, err.message], ["dead", "rehire date 2026-11-10 is not after the Clearview termination date 2026-11-10"]);
@@ -310,18 +350,18 @@ module.exports = async () => {
 
   await test("connector: update PATCH; classification of Clearview errors (401/403 abort, 400/422/404 dead, 5xx/429/network retry); resolveCreated", async () => {
     const f = fakeFetch({ "PATCH /api/v2/employee/55501": [200, {}] });
-    const body = [{ op: "replace", path: "empCatCode", value: "FullTime" }];
+    const body = [{ op: "replace", path: "employeeCategoryCode", value: "FullTime" }];
     eq(await connector(f).execute(planOf("update", body), ctxFor()), { responseRef: "employee:55501", xref: undefined }); eq(f.calls[0].body, body);
-    eq(f.calls.length, 1, "the documented name accepted: one call");
-    // Clearview refuses the documented name as an unknown path (seen live, delivery 810): the same patch goes again with the GET's names
+    eq(f.calls.length, 1, "the name Clearview accepts goes first: one call");
+    // a name refused as an unknown path (seen live for the documented empCatCode, delivery 810): the same patch goes again with the other spellings
     const unknown = (seg) => [400, { message: `The target location specified by path segment '${seg}' was not found.` }];
-    let g = fakeFetch({ "PATCH /api/v2/employee/55501": (n) => n === 1 ? unknown("empCatCode") : [200, {}] });
+    let g = fakeFetch({ "PATCH /api/v2/employee/55501": (n) => n === 1 ? unknown("employeeCategoryCode") : [200, {}] });
     let u = await connector(g).execute(planOf("update", body), ctxFor());
-    eq(g.calls.map(c => c.body[0].path), ["empCatCode", "/payAndBenefitInformation/employeeCategoryCode"]); eq(g.calls[1].body[0].value, "FullTime");
-    eq(u, { responseRef: "employee:55501", xref: undefined, warning: "Clearview refused the documented field name; accepted /payAndBenefitInformation/employeeCategoryCode" });
+    eq(g.calls.map(c => c.body[0].path), ["employeeCategoryCode", "empCatCode"]); eq(g.calls[1].body[0].value, "FullTime");
+    eq(u, { responseRef: "employee:55501", xref: undefined, warning: "Clearview refused the first field name; accepted empCatCode" });
     g = fakeFetch({ "PATCH /api/v2/employee/55501": (n) => n <= 2 ? unknown("x") : [200, {}] });
     u = await connector(g).execute(planOf("update", body), ctxFor());
-    eq([g.calls.length, g.calls[2].body[0].path, u.warning], [3, "employeeCategoryCode", "Clearview refused the documented field name; accepted employeeCategoryCode"]);
+    eq([g.calls.length, g.calls[2].body[0].path, u.warning], [3, "/payAndBenefitInformation/employeeCategoryCode", "Clearview refused the first field name; accepted /payAndBenefitInformation/employeeCategoryCode"]);
     g = fakeFetch({ "PATCH /api/v2/employee/55501": unknown("empCatCode") });
     let dead = null; try { await connector(g).execute(planOf("update", body), ctxFor()); } catch (e) { dead = e; }
     eq([g.calls.length, dead.kind], [3, "dead"]); assert(/path segment 'empCatCode' was not found\. Tried 3 spellings of the field name; none accepted$/.test(dead.message), dead.message);
@@ -349,7 +389,7 @@ module.exports = async () => {
     const readCalls = [];
     const reads = {
       async employeeByExternalId(co, x) { readCalls.push(`byExternalId ${x}`); return null; },
-      async employeeByNumber(co, n) { readCalls.push(`byNumber ${n}`); return emp("Active"); },
+      async employeeByNumber(co, n) { readCalls.push(`byNumber ${n}`); return n === "100999" ? null : emp("Active"); },
       async employee(co, id) { readCalls.push(`employee ${id}`); return emp("Active"); },
       async jobs(co, id, inactive) { readCalls.push(`jobs ${id} ${inactive}`); return [{ jobId: 9441, jobCode: 1, jobStatus: "A", primaryJob: true, payRates: [{ payId: 1, effectiveDate: "2026-01-01", payRate: 17 }] }]; },
       async storeAssignments(co, id, inactive) { readCalls.push(`assignments ${id} ${inactive}`); return []; },
@@ -362,10 +402,10 @@ module.exports = async () => {
     await c.execute(planOf("terminate", { terminationDate: "2026-10-18", terminationReasonId: 13078 }), ctxFor({ xref: null }));
     await c.execute(planOf("pay", { effectiveDate: "2026-11-01", payTypeCode: "H", payRate: 18, salaryHours: null }), ctxFor());
     await c.execute(planOf("store", { assignment: { storeId: 2283, startDate: "2026-11-03", nameOnRegister: "x" }, endPrevious: null, reportingStoreId: null }), ctxFor());
-    await c.execute(planOf("import", { payAndBenefitInformation: { employeeNumber: "100234" } }), ctxFor({ xref: null }));
+    await c.execute(planOf("import", { payAndBenefitInformation: { employeeNumber: "100999" } }), ctxFor({ xref: null, employment: { ...ctxFor().employment, employeeNumber: "100999" } }));
     await c.resolveCreated({ deliveryId: 1, employeeId: "EWLTH200NRY0", companyId: "SWN6T", employeeNumber: "100234", lastName: "Example", finishedUtc: new Date() });
-    eq(readCalls, ["byExternalId EWLTH200NRY0", "byNumber 100234", "employee 55501", "jobs 55501 false", "assignments 55501 false", "byExternalId EWLTH200NRY0", "byExternalId EWLTH200NRY0", "byNumber 100234"]);
-    eq(seq(f), ["POST /employeeStatus/55501/terminate", "POST /employeeJob/55501/job/9441/pay", "POST /employeeStoreAssignment/55501", "GET /employee/import/100234/status", "POST /employee/import"]);
+    eq(readCalls, ["byExternalId EWLTH200NRY0", "byNumber 100234", "employee 55501", "jobs 55501 false", "assignments 55501 false", "byExternalId EWLTH200NRY0", "byNumber 100999", "byExternalId EWLTH200NRY0", "byNumber 100234"]);
+    eq(seq(f), ["POST /employeeStatus/55501/terminate", "POST /employeeJob/55501/job/9441/pay", "POST /employeeStoreAssignment/55501", "GET /employee/import/100999/status", "POST /employee/import"]);
     assert(!f.calls.some(x => x.method === "GET" && /\/employee\/(?!import\/)|employeeJob\/|employeeStoreAssignment\//.test(x.path)), "no employee read reached the client (import status is a New Hires lookup and stays)");
     const api = new ClearviewApiReads(client(fakeFetch({ "GET /api/v2/employeeJob/5": [200, [{ jobId: 1 }]], "GET /api/v2/terminationReason": [200, ""] })));
     eq((await api.jobs("SWN6T", 5, true)).length, 1); eq(await api.terminationReasons("SWN6T"), []); eq(await api.employeeByNumber("SWN6T", "1"), null);

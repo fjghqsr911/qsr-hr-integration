@@ -142,8 +142,8 @@ export function plan(ctx: DeliveryContext, sensitive: Sensitive, cfg: MapperConf
         jobAndPayInformation: { primaryJobCode: toInt(code(ctx, "job", emp.jobCode, "job").destinationCode, "job code"), payTypeCode: pay.payTypeCode, payRate: pay.payRate },
         additionalInformation: { externalId: emp.employeeId }
       };
-      steps.push({ method: "GET", path: `/employee/externalId/${emp.employeeId}`, note: "exists -> record xref, nothing to import" });
-      steps.push({ method: "GET", path: `/employee/import/${employeeNumber}/status`, note: "already in staging -> sent" });
+      steps.push({ method: "GET", path: `/employee/externalId/${emp.employeeId}`, note: "exists (by this id, else by the employee number) -> record xref, nothing to import" });
+      steps.push({ method: "GET", path: `/employee/import/${employeeNumber}/status`, note: "AwaitingApproval -> already in staging, nothing sent; any other answer -> import" });
       steps.push({ method: "POST", path: "/employee/import", body: payload });
       return done("import", payload);
     }
@@ -153,7 +153,7 @@ export function plan(ctx: DeliveryContext, sensitive: Sensitive, cfg: MapperConf
       const category = ev.terminationCategory ?? (ev.eventType === "Leave of absence" ? "Leave" : null);
       const reason = lookup(ctx, "termination", category);
       const payload = { terminationDate: eff, terminationReasonId: reason ? toInt(reason.destinationId ?? reason.destinationCode, "terminationReasonId") : cfg.terminationReasonId };
-      steps.push({ method: "GET", path: `/employee/${ref}`, note: "already inactive with the same date -> sent; different date -> PUT" });
+      steps.push({ method: "GET", path: `/employee/${ref}`, note: "already inactive with the same date -> nothing sent; different date -> PUT; active and the date is on or before Clearview's hire / rehire date -> review" });
       steps.push({ method: "POST", path: `/employeeStatus/${ref}/terminate`, body: payload });
       return done("terminate", payload);
     }
@@ -212,7 +212,8 @@ export function plan(ctx: DeliveryContext, sensitive: Sensitive, cfg: MapperConf
         return done("update", payload);
       }
       const ft = up(emp.fullOrPartTime) === "F" || ev.eventType === "Part-time to full-time";
-      const payload = [{ op: "replace", path: "empCatCode", value: ft ? "FullTime" : "PartTime" }];
+      // the name Clearview's PATCH accepts (its swagger documents empCatCode, which it refuses: see patchVariants in the connector)
+      const payload = [{ op: "replace", path: "employeeCategoryCode", value: ft ? "FullTime" : "PartTime" }];
       steps.push({ method: "PATCH", path: `/employee/${ref}`, body: payload });
       return done("update", payload);
     }

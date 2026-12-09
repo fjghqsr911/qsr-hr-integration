@@ -42,7 +42,7 @@ module.exports = async () => {
       find(id) { return s.rows.find(r => r.deliveryId === id); },
       async markShadow(id, hash, stored, operation) { Object.assign(s.find(id), { status: "shadow", hash, modeAtSend: "shadow", responseRef: `shadow:${operation}` }); s.shadow.set(id, stored); },
       async savePayload(id, stored) { if (opts.savePayloadFails) throw new Error("payload table unavailable"); s.payloads.set(id, { stored, statusWhenSaved: s.find(id).status }); },
-      async markSent(id, hash, operation, responseRef, warning) { const r = s.find(id); Object.assign(r, { status: "sent", hash, modeAtSend: "live", attempts: r.attempts + 1, responseRef, lastError: warning }); s.lastSent.set(`${r.employeeId}|${operation}`, hash); },
+      async markSent(id, hash, operation, responseRef, warning, status = "sent") { const r = s.find(id); Object.assign(r, { status, hash, modeAtSend: "live", attempts: r.attempts + 1, responseRef, lastError: warning }); s.lastSent.set(`${r.employeeId}|${operation}`, hash); },
       async markUnchanged(id, hash) { Object.assign(s.find(id), { status: "unchanged", hash, modeAtSend: "live" }); },
       async markFailed(id, attempts, next, error) { Object.assign(s.find(id), { status: "failed", attempts, nextAttemptUtc: next, lastError: error }); },
       async markDead(id, attempts, error) { Object.assign(s.find(id), { status: "dead", attempts, nextAttemptUtc: null, lastError: error }); },
@@ -51,7 +51,7 @@ module.exports = async () => {
       async markReview(id, reason) { Object.assign(s.find(id), { status: "review", lastError: reason }); },
       async upsertXref(_d, employeeId, externalId, source) { s.xref.set(employeeId, { externalId, source }); },
       async pendingCreates() {
-        return s.rows.filter(r => r.action === "create" && r.status === "sent" && String(r.responseRef ?? "").startsWith("import:") && !s.xref.has(r.employeeId))
+        return s.rows.filter(r => r.action === "create" && ["sent", "unchanged"].includes(r.status) && String(r.responseRef ?? "").startsWith("import:") && !s.xref.has(r.employeeId))
           .map(r => ({ deliveryId: r.deliveryId, employeeId: r.employeeId, companyId: "SWN6T", employeeNumber: "100234", lastName: "Example", finishedUtc: r.finishedUtc ?? NOW }));
       },
       async queueStats() {
@@ -122,6 +122,38 @@ module.exports = async () => {
     await run(store2, c2); eq(asked, 1); eq(store2.xref.has("E1"), false); eq(c2.executed[0].operation, "import", "a miss imports as before");
     const store3 = fakeStore([row(3, { action: "create" })]); const c3 = fakeConnector(); asked = 0; c3.resolveExisting = async () => { asked++; return null; };
     await run(store3, c3, ukg(), { liveEnabled: false }); eq(asked, 0, "shadow runs never call Clearview");
+  });
+
+  await test("runner: a result with nothingSent is recorded as unchanged with its note, reference and last_sent, never as sent; a review thrown by execute -> review with the reason, that employee stopped", async () => {
+    let store = fakeStore([row(1)]);
+    let { r } = await run(store, fakeConnector({ execute: async () => ({ responseRef: "pay:7", warning: "pay row already present with this rate", nothingSent: true }) }));
+    eq([r.sent, r.unchanged, r.status], [0, 1, "succeeded"]);
+    eq([store.find(1).status, store.find(1).lastError, store.find(1).responseRef, store.find(1).attempts], ["unchanged", "pay row already present with this rate", "pay:7", 1]);
+    assert(store.lastSent.has("E1|pay"), "the destination has this payload: last_sent is recorded as for a send");
+    store = fakeStore([row(1, { action: "create" })]);
+    const staged = fakeConnector({ execute: async () => ({ responseRef: "import:100234", warning: "already in Clearview staging (AwaitingApproval): waiting for Payroll to add it", nothingSent: true }) });
+    await run(store, staged); eq([store.find(1).status, staged.resolved], ["unchanged", ["E1"]], "a staged import still waits for Payroll in the pending-creates pass");
+    store = fakeStore([row(1, { action: "terminate", effectiveDate: "2026-10-01" }), row(2, { effectiveDate: "2026-10-02" }), row(3, { employeeId: "E2" })]);
+    const reason = "termination date 2026-10-01 is the same day as the hire date Clearview has (2026-10-01); Clearview refuses that";
+    ({ r } = await run(store, fakeConnector({ execute: async (plan) => { if (plan.operation === "terminate") throw new DeliveryError("review", reason); return { responseRef: "ok" }; } })));
+    eq([r.review, r.sent, r.dead, r.failed, r.status], [1, 1, 0, 0, "succeeded"]);
+    eq([store.find(1).status, store.find(1).lastError, store.find(1).attempts], ["review", reason, 0]); eq([store.find(2).status, store.find(3).status], ["pending", "sent"]);
+  });
+
+  await test("runner: live delivery with a stored id -> verifyXref first: same id -> nothing written; another id -> stored and planned with; null -> planned without an id and the stored row kept (a create is looked up, then imported); never asked in shadow", async () => {
+    const stored = () => ({ xref: { E1: { externalId: "55501", source: "extract" } } });
+    let store = fakeStore([row(1)], stored());
+    let c = fakeConnector(); let asked = 0; c.verifyXref = async (ctx) => { asked++; return ctx.xref.externalId; };
+    await run(store, c); eq([asked, store.xref.get("E1").source, c.executed[0].steps[0].path], [1, "extract", "/x/55501"]);
+    store = fakeStore([row(1)], stored()); c = fakeConnector(); c.verifyXref = async () => "66602";
+    const second = await run(store, c);
+    eq([store.xref.get("E1").externalId, store.xref.get("E1").source, c.executed[0].steps[0].path], ["66602", "matched", "/x/66602"]);
+    assert(second.logs.some(l => /delivery 1: stored clearview id replaced by the one found for company SWN6T/.test(l)), "the replacement is logged without either id");
+    store = fakeStore([row(1, { action: "create" })], stored()); c = fakeConnector(); let existing = 0; c.verifyXref = async () => null; c.resolveExisting = async () => { existing++; return null; };
+    await run(store, c);
+    eq([existing, c.executed[0].operation, c.executed[0].steps[0].path, store.xref.get("E1").externalId], [1, "import", "/x/$lookup:employeeId", "55501"], "hired into the other organization: imported there, the stored row left alone");
+    store = fakeStore([row(1)], stored()); c = fakeConnector(); asked = 0; c.verifyXref = async () => { asked++; return null; };
+    await run(store, c, ukg(), { liveEnabled: false }); eq(asked, 0, "shadow runs never call Clearview");
   });
 
   await test("runner: live -> execute, last_sent recorded; same payload next time -> unchanged without execute; changed pay -> sent", async () => {
@@ -432,6 +464,11 @@ module.exports = async () => {
     await s.loadContext(d); eq(pool.calls.filter(c => /ref.destination_codes/.test(c.text)).length, 1, "codes read once per run");
 
     const hash = payloadHash({ a: 1 });
+    pool.calls.length = 0;
+    const storeSource = require("fs").readFileSync(path.join(DIST, "shared", "deliveryStore.js"), "utf8");       // markSent runs in a transaction: its text is checked
+    assert(/SET status = @status, mode_at_send = 'live'/.test(storeSource) && /status === "unchanged" \? "unchanged" : "sent"/.test(storeSource),
+      "markSent writes sent, or unchanged when the connector wrote nothing; last_sent is recorded either way");
+    assert(/d\.status IN \('sent', 'unchanged'\) AND d\.response_ref LIKE 'import:%'/.test(PENDING_CREATES_SQL), "a staged import recorded as unchanged is still resolved later");
     pool.calls.length = 0;
     await s.markUnchanged(9, hash); await s.markFailed(9, 2, NOW, `UKG ${FAKE_YEAR}`); await s.markDead(9, 5, "x"); await s.markWaiting(9, NOW, "w"); await s.markSkipped(9, "s"); await s.markReview(9, "r");
     const texts = pool.calls.map(c => c.text);
